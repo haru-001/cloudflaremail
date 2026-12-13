@@ -3,6 +3,9 @@ name = "cloudflaremail"
 main = "src/server.js"
 compatibility_date = "2026-03-18"
 
+# 部署时保留在 Cloudflare 控制台里手动添加的变量（不加这一行，wrangler deploy 会用下面的 [vars] 覆盖掉控制台变量）
+keep_vars = true
+
 # D1 数据库绑定
 [[d1_databases]]
 binding = "TEMP_MAIL_DB"
