@@ -134,7 +134,7 @@ export async function listUsersWithCounts(db, { limit = 50, offset = 0, sort = '
  * @returns {Promise<object>} 分配结果对象
  * @throws {Error} 当邮箱地址无效、用户不存在或达到邮箱上限时抛出异常
  */
-export async function assignMailboxToUser(db, { userId = null, username = null, address }) {
+export async function assignMailboxToUser(db, { userId = null, username = null, address, exclusive = false }) {
   const normalized = String(address || '').trim().toLowerCase();
   if (!normalized) throw new Error('邮箱地址无效');
   // 查询或创建邮箱
@@ -154,8 +154,22 @@ export async function assignMailboxToUser(db, { userId = null, username = null, 
   const quota = await getCachedUserQuota(db, uid);
   if (quota.used >= quota.limit) throw new Error('已达到邮箱上限');
 
-  // 绑定（唯一约束避免重复）
-  await db.prepare('INSERT OR IGNORE INTO user_mailboxes (user_id, mailbox_id) VALUES (?, ?)').bind(uid, mailboxId).run();
+  if (exclusive) {
+    // 用户自助创建（/api/create、/api/generate）时，一个邮箱只能被一个用户认领：
+    // 否则任何用户都能「创建」他人已有的地址，从而读取、转发、清空其邮件（上游 V5.3.2 修复的同一问题）。
+    // 用条件插入而非先查后插，避免并发认领时双方都通过校验。管理员分配（exclusive=false）不受影响。
+    const mine = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1')
+      .bind(uid, mailboxId).first();
+    if (!mine) {
+      const bound = await db.prepare(
+        'INSERT INTO user_mailboxes (user_id, mailbox_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM user_mailboxes WHERE mailbox_id = ?)'
+      ).bind(uid, mailboxId, mailboxId).run();
+      if ((bound?.meta?.changes || 0) === 0) throw new Error('该邮箱已被其他用户占用');
+    }
+  } else {
+    // 绑定（唯一约束避免重复）
+    await db.prepare('INSERT OR IGNORE INTO user_mailboxes (user_id, mailbox_id) VALUES (?, ?)').bind(uid, mailboxId).run();
+  }
   
   // 使缓存失效，下次查询时会重新获取
   invalidateUserQuotaCache(uid);

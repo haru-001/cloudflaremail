@@ -17,8 +17,9 @@ const MailboxesPage = lazy(() =>
 
 function AppFallback() {
   return (
-    <div className="flex h-svh items-center justify-center bg-[linear-gradient(180deg,#efefef_0%,#e3e3e3_100%)] dark:bg-[linear-gradient(180deg,#0f172a_0%,#111827_100%)]">
-      <div className="rounded-2xl border border-black/5 bg-white/90 px-5 py-3 text-sm text-slate-500 shadow-sm dark:border-white/10 dark:bg-slate-950/90 dark:text-slate-400">
+    <div className="workspace-root flex h-svh items-center justify-center">
+      <div className="workspace-panel flex items-center gap-3 rounded-2xl border border-border px-5 py-3 text-sm text-muted-foreground shadow-sm">
+        <span className="size-4 animate-spin rounded-full border-2 border-primary/25 border-t-primary" />
         页面加载中...
       </div>
     </div>
@@ -27,7 +28,7 @@ function AppFallback() {
 
 function ForbiddenPage() {
   return (
-    <div className="flex h-svh items-center justify-center bg-[linear-gradient(180deg,#efefef_0%,#e3e3e3_100%)] dark:bg-[linear-gradient(180deg,#0f172a_0%,#111827_100%)] p-4">
+    <div className="workspace-root flex h-svh items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl border border-black/5 bg-white/95 p-6 shadow-[0_18px_60px_rgba(15,23,42,0.10)] dark:border-white/10 dark:bg-slate-950/95">
         <div className="text-xs uppercase tracking-[0.18em] text-slate-400">Access</div>
         <h1 className="mt-2 text-2xl font-semibold tracking-[-0.04em] text-slate-900 dark:text-slate-100">

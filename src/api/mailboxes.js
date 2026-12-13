@@ -48,7 +48,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
       try {
         const payload = getJwtPayload(request, options);
         if (payload?.userId) {
-          await assignMailboxToUser(db, { userId: payload.userId, address: email });
+          await assignMailboxToUser(db, { userId: payload.userId, address: email, exclusive: payload.role !== 'admin' });
           return Response.json({ email, expires: Date.now() + 3600000 });
         }
         await getOrCreateMailboxId(db, email);
@@ -90,7 +90,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
         const payload = getJwtPayload(request, options);
         const userId = payload?.userId;
         if (userId) {
-          await assignMailboxToUser(db, { userId, address: email });
+          await assignMailboxToUser(db, { userId, address: email, exclusive: payload?.role !== 'admin' });
         } else {
           await getOrCreateMailboxId(db, email);
         }

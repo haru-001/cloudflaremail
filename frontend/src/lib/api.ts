@@ -1,14 +1,13 @@
-import {
-  fetchDomains as fetchMockDomains,
-  fetchInbox as fetchMockInbox,
-  fetchMailboxes as fetchMockMailboxes,
-  fetchQuota as fetchMockQuota,
-  fetchSent as fetchMockSent,
-  fetchUsers as fetchMockUsers,
-  type MailMessage,
-  type MailboxRecord,
-  type UserRecord,
-} from "@/lib/mock-mail"
+import type { MailMessage, MailboxRecord, UserRecord } from "@/lib/mock-mail"
+
+// 模拟数据按需动态加载，生产包不会在首屏加载它
+const loadMock = () => import("@/lib/mock-mail")
+const fetchMockDomains = async () => (await loadMock()).fetchDomains()
+const fetchMockInbox = async (mailbox: string) => (await loadMock()).fetchInbox(mailbox)
+const fetchMockMailboxes = async () => (await loadMock()).fetchMailboxes()
+const fetchMockQuota = async () => (await loadMock()).fetchQuota()
+const fetchMockSent = async (mailbox: string) => (await loadMock()).fetchSent(mailbox)
+const fetchMockUsers = async () => (await loadMock()).fetchUsers()
 
 export class ApiError extends Error {
   status: number
@@ -115,6 +114,17 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       // keep raw text
     }
 
+    // 会话过期：除登录/会话探测外，任何接口返回 401 都直接回到登录页
+    if (
+      response.status === 401 &&
+      path !== "/api/session" &&
+      path !== "/api/login" &&
+      typeof window !== "undefined" &&
+      window.location.pathname !== "/login"
+    ) {
+      window.location.assign("/login")
+    }
+
     throw new ApiError(message, response.status)
   }
 
@@ -162,6 +172,7 @@ function mapEmail(item: ApiEmailListItem, mailbox: string, mode: "inbox" | "sent
     verificationCode: item.verification_code,
     status: item.status === "delivered" || item.status === "queued" ? item.status : undefined,
     downloadUrl: item.download || undefined,
+    isRead: mode === "sent" ? true : Boolean(item.is_read),
   }
 }
 
@@ -239,7 +250,9 @@ export async function logoutRequest() {
 export async function fetchDomains() {
   try {
     return await requestJson<string[]>("/api/domains")
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockDomains()
   }
 }
@@ -247,7 +260,9 @@ export async function fetchDomains() {
 export async function fetchQuota() {
   try {
     return await requestJson<{ limit: number; used: number; remaining: number }>("/api/user/quota")
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockQuota()
   }
 }
@@ -256,7 +271,9 @@ export async function fetchMailboxes() {
   try {
     const data = await requestJson<MailboxesResponse>("/api/mailboxes?limit=200&offset=0")
     return normalizeMailboxResponse(data).list.map(mapMailbox)
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockMailboxes()
   }
 }
@@ -295,7 +312,9 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
       size: pageSize,
       hasMore: currentPage * pageSize < (data.total || data.list.length),
     }
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     const all = await fetchMockMailboxes()
     const keyword = query.q?.trim().toLowerCase() ?? ""
     const filtered = keyword
@@ -365,7 +384,9 @@ export async function fetchInbox(mailbox: string) {
       `/api/emails?mailbox=${encodeURIComponent(mailbox)}&limit=50`,
     )
     return list.map((item) => mapEmail(item, mailbox, "inbox"))
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockInbox(mailbox)
   }
 }
@@ -374,7 +395,9 @@ export async function fetchInboxDetail(id: number, mailbox: string): Promise<Mai
   try {
     const item = await requestJson<ApiEmailListItem>(`/api/email/${id}`)
     return mapEmail(item, mailbox, "inbox")
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     const items = await fetchMockInbox(mailbox)
     return items.find((entry) => entry.id === id) ?? null
   }
@@ -386,7 +409,9 @@ export async function fetchSent(mailbox: string) {
       `/api/sent?from=${encodeURIComponent(mailbox)}&limit=50`,
     )
     return list.map((item) => mapEmail(item, mailbox, "sent"))
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockSent(mailbox)
   }
 }
@@ -395,7 +420,9 @@ export async function fetchSentDetail(id: number, mailbox: string): Promise<Mail
   try {
     const item = await requestJson<ApiEmailListItem>(`/api/sent/${id}`)
     return mapEmail(item, mailbox, "sent")
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     const items = await fetchMockSent(mailbox)
     return items.find((entry) => entry.id === id) ?? null
   }
@@ -473,7 +500,9 @@ export async function fetchUsers() {
   try {
     const data = await requestJson<UsersResponse>("/api/users?limit=100&offset=0")
     return normalizeUsersResponse(data).list.map(mapUser)
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     return fetchMockUsers()
   }
 }
@@ -503,7 +532,9 @@ export async function fetchUsersPage(query: UsersQuery = {}) {
       size: pageSize,
       hasMore: currentPage * pageSize < (data.total || data.list.length),
     }
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     const all = await fetchMockUsers()
     const pageSize = query.size ?? 10
     const currentPage = query.page ?? 1
@@ -527,7 +558,9 @@ export async function fetchUserMailboxes(userId: number) {
   try {
     const data = await requestJson<ApiMailbox[]>(`/api/users/${userId}/mailboxes`)
     return data.map(mapMailbox)
-  } catch {
+  } catch (error) {
+    // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
+    if (!import.meta.env.DEV) throw error
     const all = await fetchMockMailboxes()
     return all.filter((_, index) => index % 2 === userId % 2)
   }

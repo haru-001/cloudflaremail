@@ -111,7 +111,7 @@ export function AppStateProvider({
   const [currentMailbox, setCurrentMailbox] = useState("")
   const [selectedDomain, setSelectedDomain] = useState("")
   const [mailboxLength, setMailboxLength] = useState([10])
-  const [forwardAddress, setForwardAddress] = useState("ops@studio.dev")
+  const [forwardAddress, setForwardAddress] = useState("")
   const [search, setSearch] = useState("")
 
   const domainsQuery = useQuery({
@@ -176,7 +176,7 @@ export function AppStateProvider({
     if (!next) {
       setMailboxes([])
       setCurrentMailbox("")
-      setForwardAddress("ops@studio.dev")
+      setForwardAddress("")
       setSearch("")
       queryClient.clear()
     }
@@ -193,29 +193,25 @@ export function AppStateProvider({
       return
     }
 
-    try {
-      const created = await generateMailboxRequest(
-        mailboxLength[0],
-        findDomainIndex(domainsQuery.data, selectedDomain),
-      )
-      setMailboxes((current) => {
-        const exists = current.some((item) => item.address === created.email)
-        if (exists) {
-          return current
-        }
+    const created = await generateMailboxRequest(
+      mailboxLength[0],
+      findDomainIndex(domainsQuery.data, selectedDomain),
+    )
+    setMailboxes((current) => {
+      const exists = current.some((item) => item.address === created.email)
+      if (exists) {
+        return current
+      }
 
-        return [createLocalMailboxRecord(created.email), ...current]
-      })
-      setCurrentMailbox(created.email)
-      setForwardAddress("")
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["mailboxes"] }),
-        queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
-        queryClient.invalidateQueries({ queryKey: ["quota"] }),
-      ])
-    } catch {
-      // keep silent for now, mock query will still render if backend unavailable
-    }
+      return [createLocalMailboxRecord(created.email), ...current]
+    })
+    setCurrentMailbox(created.email)
+    setForwardAddress("")
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["mailboxes"] }),
+      queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
+      queryClient.invalidateQueries({ queryKey: ["quota"] }),
+    ])
   }
 
   const createMailbox = async (local: string) => {
@@ -251,20 +247,13 @@ export function AppStateProvider({
       return
     }
 
-    try {
-      await toggleMailboxFavorite(mailbox.id, !mailbox.isFavorite)
-      setMailboxes((current) =>
-        current.map((item) =>
-          item.address === mailbox.address ? { ...item, isFavorite: !item.isFavorite } : item,
-        ),
-      )
-    } catch {
-      setMailboxes((current) =>
-        current.map((item) =>
-          item.address === mailbox.address ? { ...item, isFavorite: !item.isFavorite } : item,
-        ),
-      )
-    }
+    // 失败时抛出，由调用方提示错误；不再在失败时也翻转本地状态
+    await toggleMailboxFavorite(mailbox.id, !mailbox.isFavorite)
+    setMailboxes((current) =>
+      current.map((item) =>
+        item.address === mailbox.address ? { ...item, isFavorite: !item.isFavorite } : item,
+      ),
+    )
   }
 
   const saveForward = async () => {
@@ -274,11 +263,7 @@ export function AppStateProvider({
     }
 
     const nextValue = forwardAddress.trim() || null
-    try {
-      await saveMailboxForward(mailbox.id, nextValue)
-    } catch {
-      // allow optimistic fallback
-    }
+    await saveMailboxForward(mailbox.id, nextValue)
 
     setMailboxes((current) =>
       current.map((item) =>

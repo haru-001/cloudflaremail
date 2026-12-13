@@ -9,7 +9,7 @@
   --radius: 0.5rem;
   --background: oklch(0.99 0.003 276.126);
   --foreground: oklch(0.132 0.038 266.834);
-  --muted: oklch(0.859 0.033 275.627);
+  --muted: oklch(0.955 0.01 275.6);
   --muted-foreground: oklch(0.486 0.033 275.191);
   --popover: oklch(0.99 0.003 276.126);
   --popover-foreground: oklch(0.132 0.038 266.834);
@@ -21,10 +21,10 @@
   --primary-foreground: oklch(1 0 180);
   --secondary: oklch(0.924 0.01 276.027);
   --secondary-foreground: oklch(0.398 0.042 274.532);
-  --accent: oklch(0.84 0.028 275.716);
+  --accent: oklch(0.935 0.025 275.7);
   --accent-foreground: oklch(0.311 0.044 273.911);
-  --destructive: oklch(0.399 0.133 37.091);
-  --destructive-foreground: oklch(0.874 0.07 40.905);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
   --ring: oklch(0.46 0.18 268.518);
   --chart-1: oklch(0.46 0.18 268.518);
   --chart-2: oklch(0.924 0.01 276.027);
@@ -87,16 +87,16 @@
   --card-foreground: oklch(0.983 0.002 276.136);
   --border: oklch(0.234 0.005 275.888);
   --input: oklch(0.234 0.005 275.888);
-  --primary: oklch(0.46 0.18 268.518);
+  --primary: oklch(0.62 0.19 264);
   --primary-foreground: oklch(1 0 180);
   --secondary: oklch(0.225 0.017 275.068);
   --secondary-foreground: oklch(0.76 0.029 275.642);
   --accent: oklch(0.286 0.035 274.21);
   --accent-foreground: oklch(0.815 0.03 275.658);
-  --destructive: oklch(0.673 0.216 37.168);
+  --destructive: oklch(0.704 0.191 22.216);
   --destructive-foreground: oklch(1 0 180);
-  --ring: oklch(0.46 0.18 268.518);
-  --chart-1: oklch(0.46 0.18 268.518);
+  --ring: oklch(0.62 0.19 264);
+  --chart-1: oklch(0.62 0.19 264);
   --chart-2: oklch(0.225 0.017 275.068);
   --chart-3: oklch(0.286 0.035 274.21);
   --chart-4: oklch(0.255 0.02 274.979);
@@ -207,7 +207,27 @@
   }
 
   ::selection {
-    background: color-mix(in oklab, var(--color-primary) 24%, white);
+    background: color-mix(in oklab, var(--color-primary) 28%, transparent);
+  }
+
+  /* 细滚动条，和毛玻璃面板更协调 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--color-foreground) 18%, transparent) transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--color-ring) 70%, transparent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 }
 
@@ -265,5 +285,14 @@
   50% {
     opacity: 0.7;
     transform: scale(1.05);
+  }
+}
+
+@keyframes loading-bar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
   }
 }

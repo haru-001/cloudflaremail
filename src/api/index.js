@@ -7,7 +7,96 @@ import { handleUsersApi } from './users.js';
 import { handleMailboxesApi } from './mailboxes.js';
 import { handleEmailsApi } from './emails.js';
 import { handleSendApi } from './send.js';
-import { getJwtPayload, errorResponse } from './helpers.js';
+import {
+  getJwtPayload,
+  errorResponse,
+  getAuthContext,
+  getMailboxAccess,
+  getMessageAccess,
+  getSentEmailAccess,
+} from './helpers.js';
+
+/**
+ * 集中式归属校验：在分发到各业务处理器之前，确认当前身份对目标邮箱/邮件/发件记录有权限。
+ * 原实现只对「邮箱登录」用户做了部分 GET 校验，普通用户可凭任意 mailbox 参数或邮件 id 读取/删除他人数据。
+ * 管理员（含 __root__）不受影响；演示模式（guest）直接返回模拟数据，也不受影响。
+ * @returns {Promise<Response|null>} 拒绝时返回响应，放行返回 null
+ */
+async function enforceResourceAccess(request, db, url, path, options) {
+  if (options.mockOnly) return null;
+  const ctx = getAuthContext(request, options);
+  if (ctx.isAdmin) return null;
+  const method = request.method;
+  const deny = () => errorResponse('无权访问该邮箱或邮件', 403);
+
+  // 按邮箱参数访问：收件列表 / 清空收件
+  if (path === '/api/emails' && (method === 'GET' || method === 'DELETE')) {
+    const mailbox = url.searchParams.get('mailbox');
+    if (!mailbox) return null; // 由业务处理器返回 400
+    const access = await getMailboxAccess(db, request, options, { address: mailbox });
+    if (access.exists && !access.allowed) return deny();
+    return null;
+  }
+
+  // 批量详情：过滤掉不属于自己的 id
+  if (path === '/api/emails/batch' && method === 'GET') {
+    const ids = String(url.searchParams.get('ids') || '').split(',').map(s => parseInt(s, 10)).filter(n => n > 0).slice(0, 50);
+    const allowed = [];
+    for (const id of ids) {
+      const access = await getMessageAccess(db, request, options, id);
+      if (access.allowed) allowed.push(id);
+    }
+    url.searchParams.set('ids', allowed.join(','));
+    return null;
+  }
+
+  // 单封邮件：详情 / 下载 / 删除
+  if (path.startsWith('/api/email/')) {
+    const id = path.split('/')[3];
+    if (!/^\d+$/.test(String(id || ''))) return null;
+    const access = await getMessageAccess(db, request, options, id);
+    if (access.exists && !access.allowed) return deny();
+    return null;
+  }
+
+  // 发件记录列表 / 发信：from 必须是自己的邮箱
+  if (path === '/api/sent' && method === 'GET') {
+    const from = url.searchParams.get('from') || url.searchParams.get('mailbox') || '';
+    if (!from) return null;
+    const access = await getMailboxAccess(db, request, options, { address: from });
+    if (!access.allowed) return deny();
+    return null;
+  }
+
+  if (path.startsWith('/api/sent/')) {
+    const access = await getSentEmailAccess(db, request, options, path.split('/')[3], 'id');
+    if (access.exists && !access.allowed) return deny();
+    return null;
+  }
+
+  if ((path === '/api/send' || path === '/api/send/batch') && method === 'POST') {
+    try {
+      const body = await request.clone().json();
+      const froms = Array.isArray(body) ? body.map(item => item?.from) : [body?.from];
+      for (const from of froms) {
+        if (!from) return errorResponse('缺少发件人 from', 400);
+        const access = await getMailboxAccess(db, request, options, { address: from });
+        if (!access.allowed) return errorResponse('只能使用自己的邮箱发信', 403);
+      }
+    } catch (_) { /* 交给业务处理器返回 400 */ }
+    return null;
+  }
+
+  // 按 resend_id 查询 / 修改 / 取消
+  if (path.startsWith('/api/send/')) {
+    const access = await getSentEmailAccess(db, request, options, path.split('/')[3], 'resend_id');
+    if (access.exists && !access.allowed) return deny();
+    if (!access.exists) return deny();
+    return null;
+  }
+
+  return null;
+}
 
 /**
  * 处理所有 API 请求
@@ -74,6 +163,10 @@ export async function handleApiRequest(request, db, mailDomains, options = {
       }
     }
   }
+
+  // 统一的资源归属校验
+  const accessDenied = await enforceResourceAccess(request, db, url, path, options);
+  if (accessDenied) return accessDenied;
 
   // 依次尝试各个 API 处理器
   let response;

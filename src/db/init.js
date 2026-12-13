@@ -21,11 +21,10 @@ export async function initDatabase(db) {
     // 仅首次启动时执行完整初始化
     if (_isFirstInit) {
       await performFirstTimeSetup(db);
+      // D1 默认开启外键约束；这里只在实例首次启动时执行一次，避免每个请求多一次 D1 调用
+      await db.exec(`PRAGMA foreign_keys = ON;`);
       _isFirstInit = false;
     }
-    
-    // 每次都确保外键约束开启
-    await db.exec(`PRAGMA foreign_keys = ON;`);
   } catch (error) {
     console.error('数据库初始化失败:', error);
     throw error;

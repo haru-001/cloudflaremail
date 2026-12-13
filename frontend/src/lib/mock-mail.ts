@@ -21,6 +21,7 @@ export type MailMessage = {
   verificationCode?: string
   status?: "delivered" | "queued"
   downloadUrl?: string
+  isRead?: boolean
 }
 
 export type UserRecord = {

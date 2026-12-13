@@ -3,6 +3,8 @@
  * @module middleware/auth
  */
 
+import { verifyPassword, timingSafeEqual } from '../utils/common.js';
+
 export const COOKIE_NAME = 'iding-session';
 
 // 默认会话过期时间（天）
@@ -148,42 +150,8 @@ export async function verifyMailboxLogin(emailAddress, password, DB) {
   }
 }
 
-/**
- * SHA256哈希函数
- */
-async function sha256Hex(text) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(text);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * 验证密码
- * @param {string} rawPassword - 原始密码
- * @param {string} hashed - 哈希密码
- * @returns {Promise<boolean>} 验证结果
- */
-export async function verifyPassword(rawPassword, hashed) {
-  if (!hashed) return false;
-  try {
-    const hex = (await sha256Hex(rawPassword)).toLowerCase();
-    return hex === String(hashed || '').toLowerCase();
-  } catch (_) {
-    return false;
-  }
-}
-
-/**
- * 生成密码哈希
- * @param {string} password - 原始密码
- * @returns {Promise<string>} 哈希后的密码
- */
-export async function hashPassword(password) {
-  return await sha256Hex(password);
-}
-
+// 密码哈希/校验统一由 utils/common.js 提供（PBKDF2，兼容旧版 SHA-256）
+export { verifyPassword, hashPassword } from '../utils/common.js';
 function base64UrlEncode(data) {
   const s = typeof data === 'string' ? data : String.fromCharCode(...(data instanceof Uint8Array ? data : new Uint8Array()));
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+/g, '');
@@ -252,9 +220,9 @@ export function checkRootAdminOverride(request, JWT_TOKEN) {
       urlToken = u.searchParams.get('admin_token') || '';
     } catch (_) { }
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    if (bearer && bearer === JWT_TOKEN) return { role: 'admin', username: '__root__', userId: 0 };
-    if (xToken && xToken === JWT_TOKEN) return { role: 'admin', username: '__root__', userId: 0 };
-    if (urlToken && urlToken === JWT_TOKEN) return { role: 'admin', username: '__root__', userId: 0 };
+    if (bearer && timingSafeEqual(bearer, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
+    if (xToken && timingSafeEqual(xToken, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
+    if (urlToken && timingSafeEqual(urlToken, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
     return null;
   } catch (_) {
     return null;

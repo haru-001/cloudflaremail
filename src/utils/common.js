@@ -58,8 +58,58 @@ export async function sha256Hex(text) {
   return out;
 }
 
+// ==================== 密码哈希（PBKDF2，兼容旧版 SHA-256） ====================
+
+const PBKDF2_PREFIX = 'pbkdf2:sha256:';
+// Cloudflare Workers 的 WebCrypto 对 PBKDF2 迭代次数上限为 100000
+const PBKDF2_ITERATIONS = 100000;
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function pbkdf2Bits(password, salt, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(password || '')), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256);
+  return new Uint8Array(bits);
+}
+
+/** 常量时间比较，避免时序侧信道 */
+export function timingSafeEqual(a, b) {
+  const x = String(a ?? '');
+  const y = String(b ?? '');
+  let diff = x.length ^ y.length;
+  const len = Math.max(x.length, y.length);
+  for (let i = 0; i < len; i++) diff |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
 /**
- * 验证原始密码与哈希密码是否匹配
+ * 生成带盐密码哈希，格式：pbkdf2:sha256:{iterations}:{salt_b64}:{hash_b64}
+ * 仍存放在原 password_hash 字段中，无需改表结构
+ */
+export async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await pbkdf2Bits(password, salt, PBKDF2_ITERATIONS);
+  return `${PBKDF2_PREFIX}${PBKDF2_ITERATIONS}:${bytesToBase64(salt)}:${bytesToBase64(hash)}`;
+}
+
+/** 是否为旧版无盐 SHA-256 哈希（登录成功后可自动升级） */
+export function isLegacyPasswordHash(hashed) {
+  return !!hashed && !String(hashed).startsWith(PBKDF2_PREFIX);
+}
+
+/**
+ * 验证原始密码与哈希密码是否匹配（同时支持 PBKDF2 与旧版 SHA-256）
  * @param {string} rawPassword - 原始明文密码
  * @param {string} hashed - 已哈希的密码
  * @returns {Promise<boolean>} 验证结果，true表示密码匹配
@@ -67,8 +117,15 @@ export async function sha256Hex(text) {
 export async function verifyPassword(rawPassword, hashed) {
   if (!hashed) return false;
   try {
+    const stored = String(hashed);
+    if (stored.startsWith(PBKDF2_PREFIX)) {
+      const [iterStr, saltB64, hashB64] = stored.slice(PBKDF2_PREFIX.length).split(':');
+      const iterations = Number(iterStr) || PBKDF2_ITERATIONS;
+      const computed = await pbkdf2Bits(rawPassword, base64ToBytes(saltB64), iterations);
+      return timingSafeEqual(bytesToBase64(computed), hashB64);
+    }
     const hex = (await sha256Hex(rawPassword)).toLowerCase();
-    return hex === String(hashed || '').toLowerCase();
+    return timingSafeEqual(hex, stored.toLowerCase());
   } catch (_) {
     return false;
   }

@@ -6,7 +6,7 @@
 import { Router, createJwt, buildSessionCookie, verifyMailboxLogin, authMiddleware } from '../middleware/index.js';
 import { handleApiRequest } from '../api/index.js';
 import { getDatabaseWithValidation } from '../db/index.js';
-import { verifyPassword } from '../utils/common.js';
+import { verifyPassword, hashPassword, isLegacyPasswordHash, timingSafeEqual } from '../utils/common.js';
 import { handleEmailReceive } from '../email/receiver.js';
 
 /**
@@ -18,7 +18,7 @@ export function createRouter() {
 
   // =================== 认证相关路由 ===================
   router.post('/api/login', async (context) => {
-    const { request, env } = context;
+    const { request, env, ctx } = context;
     let DB;
     try {
       DB = await getDatabaseWithValidation(env);
@@ -43,7 +43,7 @@ export function createRouter() {
       }
 
       // 1) 管理员
-      if (name === ADMIN_NAME && ADMIN_PASSWORD && password === ADMIN_PASSWORD) {
+      if (name === ADMIN_NAME && ADMIN_PASSWORD && timingSafeEqual(password, ADMIN_PASSWORD)) {
         let adminUserId = 0;
         try {
           const u = await DB.prepare('SELECT id FROM users WHERE username = ?').bind(ADMIN_NAME).all();
@@ -65,7 +65,7 @@ export function createRouter() {
       }
 
       // 2) 访客
-      if (name === 'guest' && GUEST_PASSWORD && password === GUEST_PASSWORD) {
+      if (name === 'guest' && GUEST_PASSWORD && timingSafeEqual(password, GUEST_PASSWORD)) {
         const token = await createJwt(JWT_TOKEN, { role: 'guest', username: 'guest' }, SESSION_EXPIRE_DAYS);
         const headers = new Headers({ 'Content-Type': 'application/json' });
         headers.set('Set-Cookie', buildSessionCookie(token, request.url, SESSION_EXPIRE_DAYS));
@@ -79,6 +79,13 @@ export function createRouter() {
           const row = results[0];
           const ok = await verifyPassword(password, row.password_hash || '');
           if (ok) {
+            // 旧版无盐 SHA-256 哈希在登录成功后自动升级为 PBKDF2（同一字段，无需改表）
+            if (isLegacyPasswordHash(row.password_hash)) {
+              try {
+                const upgraded = await hashPassword(password);
+                ctx?.waitUntil?.(DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(upgraded, row.id).run());
+              } catch (_) { }
+            }
             const role = (row.role === 'admin') ? 'admin' : 'user';
             const token = await createJwt(JWT_TOKEN, { role, username: name, userId: row.id }, SESSION_EXPIRE_DAYS);
             const headers = new Headers({ 'Content-Type': 'application/json' });

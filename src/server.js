@@ -18,6 +18,10 @@ import { forwardByLocalPart, forwardByMailboxConfig } from './email/forwarder.js
 import { parseEmailBody, extractVerificationCode } from './email/parser.js';
 import { getForwardTarget } from './db/mailboxes.js';
 
+// 路由器在模块级别只构建一次，Worker 实例内所有请求复用（原先每个请求都会重新注册全部路由）
+const router = createRouter();
+router.use(authMiddleware);
+
 export default {
   /**
    * HTTP请求处理器
@@ -41,10 +45,6 @@ export default {
       .split(/[,\s]+/)
       .map(d => d.trim())
       .filter(Boolean);
-
-    // 创建路由器并添加认证中间件
-    const router = createRouter();
-    router.use(authMiddleware);
 
     // 尝试使用路由器处理请求
     const routeResponse = await router.handle(request, { request, env, ctx });
