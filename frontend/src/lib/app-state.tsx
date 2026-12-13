@@ -24,6 +24,8 @@ export type SessionUser = {
   role: "admin" | "guest" | "user" | "mailbox"
   canSend?: boolean
   mailboxLimit?: number
+  /** 过期邮箱保留多少小时后清空（后端 EXPIRED_MAILBOX_GRACE_HOURS，默认 72） */
+  expiredGraceHours?: number
 }
 
 type AppStateValue = {
@@ -82,6 +84,7 @@ function mapSession(session: ApiSession | null): SessionUser | null {
     role,
     canSend: Boolean(session.can_send),
     mailboxLimit: session.mailbox_limit,
+    expiredGraceHours: session.expired_grace_hours,
   }
 }
 

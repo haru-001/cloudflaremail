@@ -100,6 +100,53 @@ export async function handleMailboxAdminApi(request, db, url, path, options) {
     return Response.json({ success: successCount > 0, success_count: successCount, fail_count: results.length - successCount, results });
   }
 
+  // 续期邮箱：{ addresses: [...], expiresIn: 秒数 }，expiresIn = 0 表示改为永久
+  // 未过期的从原到期时间往后延长；已过期（仍在宽限期内）的从现在算起。单次最多 100 个
+  if (path === '/api/mailboxes/renew' && request.method === 'POST') {
+    if (isMock) return errorResponse('演示模式不可操作', 403);
+    let body = {};
+    try { body = await request.json(); } catch (_) { return errorResponse('请求体不是合法 JSON', 400); }
+    const list = Array.isArray(body?.addresses) ? body.addresses : [];
+    const addresses = [...new Set(list.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean))];
+    if (addresses.length === 0) return errorResponse('缺少 addresses 参数或地址列表为空', 400);
+    if (addresses.length > 100) return errorResponse('单次最多续期100个邮箱', 400);
+    const expiresIn = Math.floor(Number(body?.expiresIn));
+    // 最长一次续 365 天
+    if (!Number.isFinite(expiresIn) || expiresIn < 0 || expiresIn > 365 * 86400) return errorResponse('expiresIn 无效（0 = 永久，最长 365 天）', 400);
+
+    const strictAdmin = isStrictAdmin(request, options);
+    const payload = getJwtPayload(request, options);
+    const uid = Number(payload?.userId || 0);
+    if (!strictAdmin && (!uid || payload?.role === 'mailbox')) return errorResponse('Forbidden', 403);
+
+    const nowMs = Date.now();
+    const results = [];
+    for (const address of addresses) {
+      try {
+        const row = await db.prepare('SELECT id, expires_at FROM mailboxes WHERE address = ? LIMIT 1').bind(address).first();
+        if (!row) { results.push({ address, success: false, error: '邮箱不存在' }); continue; }
+        if (!strictAdmin) {
+          const own = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1').bind(uid, row.id).first();
+          if (!own) { results.push({ address, success: false, error: '无权操作' }); continue; }
+        }
+        let next = null;
+        if (expiresIn > 0) {
+          const current = row.expires_at ? Date.parse(row.expires_at) : NaN;
+          const base = Number.isFinite(current) && current > nowMs ? current : nowMs;
+          next = new Date(base + expiresIn * 1000).toISOString();
+        }
+        await db.prepare('UPDATE mailboxes SET expires_at = ? WHERE id = ?').bind(next, row.id).run();
+        invalidateMailboxCache(address);
+        results.push({ address, success: true, expires_at: next });
+      } catch (e) {
+        console.error('续期失败:', address, e);
+        results.push({ address, success: false, error: '续期失败' });
+      }
+    }
+    const successCount = results.filter((r) => r.success).length;
+    return Response.json({ success: successCount > 0, success_count: successCount, fail_count: results.length - successCount, results });
+  }
+
   // 重置邮箱密码
   if (path === '/api/mailboxes/reset-password' && request.method === 'POST') {
     if (isMock) return Response.json({ success: true, mock: true });

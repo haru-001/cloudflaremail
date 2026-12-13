@@ -21,9 +21,9 @@ database_id = "cc4a81a7-8aea-408d-b768-1a238afc6219" # 你的database_id
 #       SESSION_EXPIRE_DAYS、MAIL_RETENTION_DAYS（邮件保留天数，0 或不填 = 不自动删除）、FORWARD_RULES
 # FORWARD_RULES="[{"prefix":"vip","email":"a@example.com"},{"prefix":"*","email":"2141083706@qq.com"}]"
 
-# 定时任务：每天 UTC 19:00（北京时间凌晨 3 点）清理过期邮件和过期邮箱
+# 定时任务：每小时清理一次（旧邮件 + 过期超过宽限期的邮箱），宽限期默认 72 小时
 [triggers]
-crons = ["0 19 * * *"]
+crons = ["17 * * * *"]
 
 # 登录限速：同一 IP 每 60 秒最多 10 次登录请求（Workers Rate Limiting，无需额外创建资源）
 # namespace_id 是你自己定的一个整数，同一账号下不同 Worker 用不同的值即可

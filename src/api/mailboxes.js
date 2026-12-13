@@ -315,6 +315,19 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
       const loginParam = url.searchParams.get('login');
       const favoriteParam = url.searchParams.get('favorite');
       const forwardParam = url.searchParams.get('forward');
+      const expiryParam = url.searchParams.get('expiry');
+      
+      // 有效期筛选：expired = 已过期（宽限期内待清除），expiring = 24 小时内到期，permanent = 永久
+      const nowIso = new Date().toISOString();
+      if (expiryParam === 'expired') {
+        whereConditions.push("(m.expires_at IS NOT NULL AND m.expires_at <> '' AND m.expires_at < ?)");
+        bindParams.push(nowIso);
+      } else if (expiryParam === 'expiring') {
+        whereConditions.push("(m.expires_at IS NOT NULL AND m.expires_at <> '' AND m.expires_at >= ? AND m.expires_at < ?)");
+        bindParams.push(nowIso, new Date(Date.now() + 86400000).toISOString());
+      } else if (expiryParam === 'permanent') {
+        whereConditions.push("(m.expires_at IS NULL OR m.expires_at = '')");
+      }
       
       // 搜索过滤（模糊匹配邮箱地址）
       if (searchParam && searchParam.trim()) {

@@ -14,6 +14,7 @@ import {
   LogIn,
   MoreHorizontal,
   Pin,
+  RefreshCw,
   Search,
   Sparkles,
   Star,
@@ -39,6 +40,7 @@ import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   batchDeleteMailboxes,
+  renewMailboxes,
   batchFavoriteMailboxesByAddress,
   batchForwardMailboxesByAddress,
   batchToggleMailboxLogin,
@@ -58,7 +60,7 @@ import { copyText } from "@/lib/utils"
 
 const PAGE_SIZE = 12
 
-type FilterKey = "all" | "favorite" | "forward"
+type FilterKey = "all" | "favorite" | "forward" | "expired"
 
 type ConfirmState = {
   open: boolean
@@ -88,17 +90,41 @@ function formatCreated(value: string) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-/** 有效期剩余：返回文案和是否快到期（24 小时内） */
-function describeExpiry(expiresAt?: string | null) {
+const RENEW_OPTIONS = [
+  { seconds: 3600, label: "1 小时" },
+  { seconds: 86400, label: "1 天" },
+  { seconds: 3 * 86400, label: "3 天" },
+  { seconds: 7 * 86400, label: "7 天" },
+  { seconds: 30 * 86400, label: "30 天" },
+  { seconds: 0, label: "永久" },
+]
+
+function formatSpan(ms: number) {
+  const hours = Math.floor(ms / 3_600_000)
+  if (hours >= 48) return `${Math.floor(hours / 24)} 天`
+  if (hours >= 1) return `${hours} 小时`
+  return `${Math.max(1, Math.floor(ms / 60_000))} 分钟`
+}
+
+/**
+ * 有效期剩余：返回文案、是否快到期（24 小时内）、是否已过期。
+ * 已过期的邮箱在宽限期内保留（可续期），之后由定时任务清空。
+ */
+function describeExpiry(expiresAt: string | null | undefined, graceHours: number) {
   if (!expiresAt) return null
   const date = parseServerDate(expiresAt)
   if (!date) return null
   const diff = date.getTime() - Date.now()
-  if (diff <= 0) return { label: "已过期", urgent: true }
+  if (diff <= 0) {
+    const purgeIn = date.getTime() + graceHours * 3_600_000 - Date.now()
+    return {
+      label: purgeIn > 0 ? `已过期·${formatSpan(purgeIn).replace(" ", "")}后清空` : "已过期·即将清空",
+      urgent: true,
+      expired: true,
+    }
+  }
   const hours = Math.floor(diff / 3_600_000)
-  if (hours >= 48) return { label: `${Math.floor(hours / 24)} 天后到期`, urgent: false }
-  if (hours >= 1) return { label: `${hours} 小时后到期`, urgent: hours < 24 }
-  return { label: `${Math.max(1, Math.floor(diff / 60_000))} 分钟后到期`, urgent: true }
+  return { label: `${formatSpan(diff)}后到期`, urgent: hours < 24, expired: false }
 }
 
 function StatusPill({
@@ -142,6 +168,9 @@ export function MailboxesPage() {
   const [shareAddress, setShareAddress] = useState("")
   const [shareOpen, setShareOpen] = useState(false)
   const [menuFor, setMenuFor] = useState<string | null>(null)
+  const [renewTargets, setRenewTargets] = useState<string[]>([])
+  const [renewOpen, setRenewOpen] = useState(false)
+  const [renewBusy, setRenewBusy] = useState(false)
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -164,6 +193,7 @@ export function MailboxesPage() {
         domain: domainFilter || undefined,
         favorite: filter === "favorite" ? true : undefined,
         forward: filter === "forward" ? true : undefined,
+        expiry: filter === "expired" ? "expired" : undefined,
       }),
   })
 
@@ -186,6 +216,8 @@ export function MailboxesPage() {
   const canManageMailboxes = session?.role === "admin"
   const canShare = session?.role === "admin" || session?.role === "user"
   const canCreate = session?.role !== "mailbox" && session?.role !== "guest"
+  const canRenew = session?.role === "admin" || session?.role === "user"
+  const graceHours = session?.expiredGraceHours ?? 72
 
   const openConfirmDialog = ({
     title,
@@ -381,6 +413,37 @@ export function MailboxesPage() {
     })
   }
 
+  const openRenewDialog = (addresses: string[]) => {
+    if (addresses.length === 0) return
+    setRenewTargets([...addresses])
+    setRenewOpen(true)
+  }
+
+  const handleRenew = async (seconds: number) => {
+    const targets = renewTargets
+    if (targets.length === 0) return
+    setRenewBusy(true)
+    try {
+      let ok = 0
+      const failed: string[] = []
+      for (let i = 0; i < targets.length; i += 100) {
+        const result = await renewMailboxes(targets.slice(i, i + 100), seconds)
+        ok += result.success_count
+        failed.push(...result.results.filter((item) => !item.success).map((item) => item.address))
+      }
+      await refreshMailboxQueries()
+      setRenewOpen(false)
+      const what = seconds === 0 ? "改为永久" : `续期 ${RENEW_OPTIONS.find((option) => option.seconds === seconds)?.label ?? ""}`
+      if (failed.length === 0) toast.success(targets.length > 1 ? `已为 ${ok} 个邮箱${what}` : `已${what}`)
+      else toast.warning(`${ok} 个已${what}，${failed.length} 个失败（无权限或不存在）`)
+      if (targets.length > 1) setSelectedAddresses(failed)
+    } catch (error) {
+      toast.error(getErrorMessage(error, "续期失败"))
+    } finally {
+      setRenewBusy(false)
+    }
+  }
+
   const handleBatchCopy = async () => {
     if (selectedAddresses.length === 0) return
     try {
@@ -416,6 +479,7 @@ export function MailboxesPage() {
     { key: "all", label: "全部", icon: <Inbox className="h-3.5 w-3.5" /> },
     { key: "favorite", label: "已收藏", icon: <Star className="h-3.5 w-3.5" /> },
     { key: "forward", label: "已设转发", icon: <Forward className="h-3.5 w-3.5" /> },
+    { key: "expired", label: "已过期", icon: <Clock className="h-3.5 w-3.5" /> },
   ]
 
   return (
@@ -545,7 +609,7 @@ export function MailboxesPage() {
                   const [local, domain] = mailbox.address.split("@")
                   const hue = identityHue(mailbox.address)
                   const selected = selectedAddresses.includes(mailbox.address)
-                  const expiry = describeExpiry(mailbox.expiresAt)
+                  const expiry = describeExpiry(mailbox.expiresAt, graceHours)
                   return (
                     <li
                       key={mailbox.id}
@@ -598,6 +662,16 @@ export function MailboxesPage() {
                             <StatusPill icon={<Clock />} tone={expiry.urgent ? "rose" : "amber"}>
                               {expiry.label}
                             </StatusPill>
+                          ) : null}
+                          {expiry && canRenew && (expiry.expired || expiry.urgent) ? (
+                            <button
+                              type="button"
+                              onClick={() => openRenewDialog([mailbox.address])}
+                              className="inline-flex items-center gap-1 rounded-md border border-primary/30 px-1.5 py-0.5 text-[11px] leading-4 font-medium text-primary transition hover:bg-primary/10"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              续期
+                            </button>
                           ) : null}
                           <span className="text-[11px] text-muted-foreground md:hidden">{formatCreated(mailbox.createdAt)}</span>
                         </div>
@@ -657,6 +731,7 @@ export function MailboxesPage() {
                                   { label: mailbox.isFavorite ? "取消收藏" : "收藏", icon: <Star className="h-3.5 w-3.5" />, run: () => handleFavoriteMailbox(mailbox) },
                                   { label: mailbox.isPinned ? "取消置顶" : "置顶", icon: <Pin className="h-3.5 w-3.5" />, run: () => handlePinMailbox(mailbox) },
                                   { label: mailbox.canLogin ? "禁止单独登录" : "允许单独登录", icon: <LogIn className="h-3.5 w-3.5" />, run: () => handleToggleLogin(mailbox) },
+                                  { label: mailbox.expiresAt ? "续期" : "设置有效期", icon: <RefreshCw className="h-3.5 w-3.5" />, run: () => openRenewDialog([mailbox.address]) },
                                   { label: "修改登录密码", icon: <KeyRound className="h-3.5 w-3.5" />, run: () => handleOpenPasswordDialog(mailbox) },
                                   { label: "重置登录密码", icon: <KeyRound className="h-3.5 w-3.5" />, run: () => handleResetPassword(mailbox) },
                                 ].map((item) => (
@@ -750,6 +825,10 @@ export function MailboxesPage() {
               <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => void handleBatchToggleLogin(false)}>
                 禁止登录
               </Button>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => openRenewDialog(selectedAddresses)}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                续期
+              </Button>
               <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => setForwardDialogOpen(true)}>
                 <Forward className="h-3.5 w-3.5" />
                 转发
@@ -823,6 +902,31 @@ export function MailboxesPage() {
                 保存
               </Button>
             </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={renewOpen} onOpenChange={(open) => !renewBusy && setRenewOpen(open)}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{renewTargets.length > 1 ? `续期 ${renewTargets.length} 个邮箱` : "续期邮箱"}</DialogTitle>
+              <DialogDescription className="break-all">
+                {renewTargets.length === 1 ? `${renewTargets[0]}。` : ""}
+                未过期的从原到期时间往后延长，已过期的从现在算起。过期超过 {graceHours} 小时的邮箱会被自动清空全部数据。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid grid-cols-3 gap-2">
+              {RENEW_OPTIONS.map((option) => (
+                <Button
+                  key={option.seconds}
+                  variant={option.seconds === 0 ? "default" : "outline"}
+                  className="h-11 rounded-xl"
+                  disabled={renewBusy}
+                  onClick={() => void handleRenew(option.seconds)}
+                >
+                  {option.seconds === 0 ? "永久" : `+${option.label}`}
+                </Button>
+              ))}
+            </div>
           </DialogContent>
         </Dialog>
 

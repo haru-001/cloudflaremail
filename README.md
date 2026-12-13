@@ -23,7 +23,7 @@
 | ✉️ 发件 | Resend 集成 · 多域名密钥 · 发件记录 · 无发件权限的账号自动隐藏「写邮件」|
 | 👥 账号 | 管理员 / 普通用户 / 邮箱单独登录 / 访客演示 · 邮箱配额 · 邮箱归属隔离 |
 | 🔌 API | 根令牌调用 · 生成邮箱 · 取邮件列表和正文 · **取最新验证码（支持等待新邮件）** |
-| 🧹 维护 | 每天定时清理过期邮件和到期邮箱（含 R2 文件）· 删除邮件/邮箱时同步删除 R2 文件 · 登录限速 |
+| 🧹 维护 | 邮箱有效期：到期后保留 72 小时可**单个或批量续期**，超过 72 小时自动清空全部数据 · 每小时定时清理旧邮件和过期邮箱（含 R2 文件）· 删除邮件/邮箱时同步删除 R2 文件 · 登录限速 |
 
 ## 部署
 
@@ -94,6 +94,7 @@ npx wrangler deploy
 | `ADMIN_TOKEN` | **机密** | 推荐 | API 根令牌，脚本调用用。不设置时会退回用 `JWT_TOKEN` 当根令牌（不推荐） |
 | `RESEND_API_KEY` | **机密** | | 发件用，格式见下文 |
 | `MAIL_RETENTION_DAYS` | 文本 | | 邮件保留天数，例如 `7`。不填或 `0` 表示不自动删除 |
+| `EXPIRED_MAILBOX_GRACE_HOURS` | 文本 | | 邮箱过期后保留多少小时可续期，超过后自动清空邮箱和全部邮件，默认 `72`（`0` = 一过期就清空） |
 | `SESSION_EXPIRE_DAYS` | 文本 | | 登录有效天数，默认 7 |
 | `GUEST_PASSWORD` | 机密 | | 设置后可用 `guest` 账号登录只读演示 |
 | `FORWARD_RULES` | 文本 | | 全局转发规则，格式见下文 |
@@ -119,7 +120,7 @@ npx wrangler deploy
 
 ```toml
 [triggers]
-crons = ["0 19 * * *"]      # 每天北京时间 3 点清理过期邮件 / 到期邮箱
+crons = ["17 * * * *"]     # 每小时清理一次旧邮件 / 过期超过 72 小时的邮箱
 
 [[ratelimits]]
 name = "LOGIN_LIMITER"      # 同一 IP 每分钟最多 10 次登录
@@ -223,6 +224,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | `POST /api/send` | 发信：`{"from":"a@example.com","to":"b@x.com","subject":"hi","text":"..."}`（需要 Resend）|
 | `GET /api/emails/search?q=github&limit=50` | 在名下所有邮箱里搜索 |
 | `GET /api/emails/unread-counts` | 名下每个邮箱的未读数：`[{"mailbox","unread"}]`（只含有未读的邮箱）|
+| `POST /api/mailboxes/renew` | 续期：`{"addresses":[...],"expiresIn":秒数}`，`0` = 改为永久；未过期的从原到期时间延长，已过期的从现在算起（单次最多 100 个）|
+| `GET /api/mailboxes?expiry=expired` | 只看已过期（宽限期内）的邮箱；也支持 `expiring`（24 小时内到期）、`permanent` |
 | `POST /api/mailboxes/batch-delete` | 批量删除邮箱及其邮件：`{"addresses":[...]}`（单次最多 100 个）→ `{"success_count","fail_count","results"}` |
 | `POST /api/emails/mark-read` | 一键已读：`{"mailbox":"x@example.com"}` 只处理这个邮箱，传 `{}` 处理名下全部 → `{"updated":N}` |
 | `POST /api/email/:id/unsubscribe` | 退订：支持一键退订时由服务器提交，否则返回退订链接 / mailto |

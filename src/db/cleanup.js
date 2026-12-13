@@ -1,12 +1,25 @@
 /**
  * 定时清理（由 wrangler.toml 的 [triggers] crons 触发）
  * 1. 删除超过 MAIL_RETENTION_DAYS 天的邮件（含 R2 原始文件）；未配置或为 0 时不删除
- * 2. 回收已过期的邮箱（mailboxes.expires_at 早于当前时间）：删除其邮件、R2 文件、用户关联和邮箱本身
+ * 2. 回收过期超过宽限期的邮箱（EXPIRED_MAILBOX_GRACE_HOURS，默认 72 小时）：删除其邮件、R2 文件、用户关联和邮箱本身
+ *    宽限期内邮箱保留，可以在「我的邮箱」里续期
  * 每次运行有上限，避免单次执行超时；积压会在后续运行中逐步清完
  * @module db/cleanup
  */
 
 import { deleteR2Objects } from '../api/helpers.js';
+
+/**
+ * 过期邮箱的宽限小时数：过期后保留这么久可续期，之后清空全部数据
+ * @param {object} env
+ * @returns {number}
+ */
+export function getExpiredGraceHours(env) {
+  const raw = env?.EXPIRED_MAILBOX_GRACE_HOURS;
+  const n = Number(raw);
+  if (raw === undefined || raw === null || String(raw).trim() === '' || !Number.isFinite(n) || n < 0) return 72;
+  return Math.floor(n);
+}
 
 const BATCH_SIZE = 200;
 const MAX_BATCHES = 10;
@@ -49,8 +62,8 @@ export async function runScheduledCleanup(db, env) {
     }
   }
 
-  // 2) 回收过期邮箱（expires_at 由创建时的「有效期」写入，ISO 格式）
-  const now = new Date().toISOString();
+  // 2) 回收过期超过宽限期的邮箱（expires_at 由创建/续期时写入，ISO 格式）
+  const now = new Date(Date.now() - getExpiredGraceHours(env) * 3600 * 1000).toISOString();
   const { results } = await db.prepare(
     "SELECT id, address FROM mailboxes WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at < ? LIMIT 50"
   ).bind(now).all();

@@ -28,6 +28,7 @@ export type ApiSession = {
   strictAdmin?: boolean
   can_send?: number
   mailbox_limit?: number
+  expired_grace_hours?: number
 }
 
 type ApiMailbox = {
@@ -83,6 +84,8 @@ type MailboxesQuery = {
   domain?: string
   favorite?: boolean
   forward?: boolean
+  /** 有效期筛选：expired 已过期（宽限期内）· expiring 24 小时内到期 · permanent 永久 */
+  expiry?: "expired" | "expiring" | "permanent"
 }
 
 type UsersQuery = {
@@ -317,6 +320,9 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
   }
   if (typeof query.forward === "boolean") {
     params.set("forward", String(query.forward))
+  }
+  if (query.expiry) {
+    params.set("expiry", query.expiry)
   }
 
   const path = `/api/mailboxes${params.size ? `?${params.toString()}` : ""}`
@@ -827,6 +833,20 @@ export async function batchToggleMailboxLogin(addresses: string[], canLogin: boo
       addresses,
       can_login: canLogin ? 1 : 0,
     }),
+  })
+}
+
+/** 续期邮箱：expiresIn 为延长的秒数，0 = 改为永久；单次最多 100 个 */
+export async function renewMailboxes(addresses: string[], expiresIn: number) {
+  return requestJson<{
+    success: boolean
+    success_count: number
+    fail_count: number
+    results: Array<{ address: string; success: boolean; error?: string; expires_at?: string | null }>
+  }>("/api/mailboxes/renew", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ addresses, expiresIn }),
   })
 }
 

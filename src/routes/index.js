@@ -9,6 +9,7 @@ import { getDatabaseWithValidation } from '../db/index.js';
 import { verifyPassword, hashPassword, isLegacyPasswordHash, timingSafeEqual } from '../utils/common.js';
 import { handleEmailReceive } from '../email/receiver.js';
 import { handleSharePublic } from '../api/share.js';
+import { getExpiredGraceHours } from '../db/cleanup.js';
 
 /**
  * 创建并配置路由器
@@ -193,6 +194,9 @@ export function createRouter() {
         response.can_send = row?.can_send ? 1 : 0;
       } catch (_) { }
     }
+
+    // 过期邮箱宽限期（小时），前端据此显示「X 后清除」
+    response.expired_grace_hours = getExpiredGraceHours(env);
 
     // 邮箱用户返回邮箱地址
     if (authPayload.role === 'mailbox' && authPayload.mailboxAddress) {
