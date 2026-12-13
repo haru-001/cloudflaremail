@@ -38,6 +38,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
+  batchDeleteMailboxes,
   batchFavoriteMailboxesByAddress,
   batchForwardMailboxesByAddress,
   batchToggleMailboxLogin,
@@ -346,6 +347,38 @@ export function MailboxesPage() {
     } catch (error) {
       toast.error(getErrorMessage(error, "批量转发失败"))
     }
+  }
+
+  const handleBatchDelete = () => {
+    const targets = [...selectedAddresses]
+    if (targets.length === 0) return
+    openConfirmDialog({
+      title: `删除 ${targets.length} 个邮箱`,
+      description:
+        targets.length <= 3
+          ? `确认后将删除 ${targets.join("、")} 以及它们的所有邮件，无法恢复。`
+          : `确认后将删除 ${targets.slice(0, 3).join("、")} 等 ${targets.length} 个邮箱以及它们的所有邮件，无法恢复。`,
+      confirmLabel: `删除 ${targets.length} 个`,
+      confirmVariant: "destructive",
+      action: async () => {
+        try {
+          let ok = 0
+          const failed: string[] = []
+          // 接口单次最多 100 个，超出时分批
+          for (let i = 0; i < targets.length; i += 100) {
+            const result = await batchDeleteMailboxes(targets.slice(i, i + 100))
+            ok += result.success_count
+            failed.push(...result.results.filter((item) => !item.success).map((item) => item.address))
+          }
+          await refreshMailboxQueries()
+          setSelectedAddresses(failed)
+          if (failed.length === 0) toast.success(`已删除 ${ok} 个邮箱`)
+          else toast.warning(`已删除 ${ok} 个，${failed.length} 个未删除（无权限或不存在），仍保持选中`)
+        } catch (error) {
+          toast.error(getErrorMessage(error, "批量删除失败"))
+        }
+      },
+    })
   }
 
   const handleBatchCopy = async () => {
@@ -698,7 +731,7 @@ export function MailboxesPage() {
         {/* 批量操作条：选中邮箱后浮在底部 */}
         {canManageMailboxes && selectedAddresses.length > 0 ? (
           <div className="pointer-events-none fixed inset-x-0 bottom-24 z-40 flex justify-center px-3">
-            <div className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-2xl border border-border bg-popover/95 p-1.5 pl-3 text-sm shadow-[0_18px_50px_color-mix(in_oklab,var(--color-foreground)_18%,transparent)] backdrop-blur-xl animate-in fade-in-0 slide-in-from-bottom-3 duration-200">
+            <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-border bg-popover/95 p-1.5 pl-3 text-sm shadow-[0_18px_50px_color-mix(in_oklab,var(--color-foreground)_18%,transparent)] backdrop-blur-xl animate-in fade-in-0 slide-in-from-bottom-3 duration-200">
               <span className="shrink-0 pr-1 text-xs text-muted-foreground">
                 已选 <span className="font-semibold text-foreground">{selectedAddresses.length}</span> 个
               </span>
@@ -720,6 +753,16 @@ export function MailboxesPage() {
               <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => setForwardDialogOpen(true)}>
                 <Forward className="h-3.5 w-3.5" />
                 转发
+              </Button>
+              <div className="mx-0.5 h-5 w-px shrink-0 bg-border" />
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 shrink-0 rounded-lg text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={handleBatchDelete}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除
               </Button>
               <Button
                 variant="ghost"

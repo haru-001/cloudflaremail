@@ -6,6 +6,8 @@ import {
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ChevronRight,
   Download,
   Eraser,
@@ -400,6 +402,48 @@ export function DashboardPage() {
       .sort((a, b) => b.unread - a.unread || b.items[0].id - a.items[0].id)
   }, [visibleMessages])
   const showGrouped = activeTab === "all" && listMode === "grouped" && !isSearching
+  // 分组视图的第一层：按邮箱尾缀（域名）分组，组按未读数、最新时间排序
+  const domainGroups = useMemo(() => {
+    const map = new Map<string, typeof groupedMessages>()
+    for (const group of groupedMessages) {
+      const domain = group.address.includes("@") ? group.address.split("@")[1] : "其他"
+      map.set(domain, [...(map.get(domain) ?? []), group])
+    }
+    return [...map.entries()]
+      .map(([domain, groups]) => ({
+        domain,
+        groups,
+        unread: groups.reduce((sum, group) => sum + group.unread, 0),
+        count: groups.reduce((sum, group) => sum + group.items.length, 0),
+        latest: Math.max(...groups.map((group) => group.items[0]?.id ?? 0)),
+      }))
+      .sort((a, b) => b.unread - a.unread || b.latest - a.latest)
+  }, [groupedMessages])
+  // 折叠的尾缀记在本地，下次打开保持
+  const [collapsedDomains, setCollapsedDomains] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("cfm:collapsed-domains") || "[]")
+      return Array.isArray(saved) ? saved.filter((item): item is string => typeof item === "string") : []
+    } catch {
+      return []
+    }
+  })
+  const saveCollapsedDomains = (next: string[]) => {
+    setCollapsedDomains(next)
+    try {
+      localStorage.setItem("cfm:collapsed-domains", JSON.stringify(next))
+    } catch {
+      // ignore
+    }
+  }
+  const toggleDomain = (domain: string) =>
+    saveCollapsedDomains(
+      collapsedDomains.includes(domain) ? collapsedDomains.filter((item) => item !== domain) : [...collapsedDomains, domain],
+    )
+  const allDomainsCollapsed = domainGroups.length > 0 && domainGroups.every((group) => collapsedDomains.includes(group.domain))
+  // 一键按尾缀折叠 / 展开
+  const toggleAllDomains = () =>
+    saveCollapsedDomains(allDomainsCollapsed ? [] : domainGroups.map((group) => group.domain))
 
   const selectedEmail =
     visibleMessages.find((message) => message.id === selectedEmailId) ??
@@ -1435,6 +1479,24 @@ export function DashboardPage() {
                 ))}
               </div>
             ) : null}
+            {showGrouped && domainGroups.length > 0 ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={toggleAllDomains}
+                    aria-label={allDomainsCollapsed ? "全部展开" : "按尾缀全部折叠"}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border px-1.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                  >
+                    {allDomainsCollapsed ? <ChevronsUpDown className="h-3.5 w-3.5" /> : <ChevronsDownUp className="h-3.5 w-3.5" />}
+                    {allDomainsCollapsed ? "展开" : "折叠"}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" sideOffset={6}>
+                  {allDomainsCollapsed ? "展开全部尾缀" : "按邮箱尾缀一键折叠"}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
             <span className="min-w-0 flex-1 truncate px-1 text-[11px] text-muted-foreground">
               {activeTab === "all"
                 ? recentUnreadCount > 0
@@ -1593,28 +1655,50 @@ export function DashboardPage() {
             </div>
           ) : null}
           {showGrouped
-            ? groupedMessages.map((group) => {
-                const isCollapsed = collapsedGroups.includes(group.address)
-                const [groupLocal, groupDomain] = group.address.split("@")
+            ? domainGroups.map((domainGroup) => {
+                const domainCollapsed = collapsedDomains.includes(domainGroup.domain)
                 return (
-                  <div key={group.address} className="mb-1">
+                  <div key={domainGroup.domain} className="mb-1.5">
                     <button
                       type="button"
-                      onClick={() => toggleGroup(group.address)}
-                      className="sticky top-0 z-10 flex w-full items-center gap-2 rounded-lg bg-[color-mix(in_oklab,var(--color-background)_92%,transparent)] px-2 py-1.5 text-left backdrop-blur"
+                      onClick={() => toggleDomain(domainGroup.domain)}
+                      className="sticky top-0 z-10 flex w-full items-center gap-2 rounded-lg border border-border/70 bg-[color-mix(in_oklab,var(--color-muted)_70%,var(--color-background))] px-2 py-1.5 text-left backdrop-blur"
+                      title={domainCollapsed ? "展开这个尾缀下的邮箱" : "折叠这个尾缀下的邮箱"}
                     >
-                      {isCollapsed ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
-                      <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${identityHue(group.address)})` }} />
-                      <span className="min-w-0 flex-1 truncate text-xs" title={group.address}>
-                        <span className="font-semibold text-foreground">{groupLocal}</span>
-                        <span className="text-muted-foreground">@{groupDomain}</span>
-                      </span>
-                      {group.unread > 0 ? (
-                        <span className="shrink-0 rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">{group.unread}</span>
+                      {domainCollapsed ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+                      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">@{domainGroup.domain}</span>
+                      <span className="shrink-0 text-[10px] text-muted-foreground">{domainGroup.groups.length} 个邮箱</span>
+                      {domainGroup.unread > 0 ? (
+                        <span className="shrink-0 rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">{domainGroup.unread}</span>
                       ) : null}
-                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{group.items.length}</span>
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{domainGroup.count}</span>
                     </button>
-                    {isCollapsed ? null : group.items.map((message) => renderMessageRow(message, true))}
+                    {domainCollapsed
+                      ? null
+                      : domainGroup.groups.map((group) => {
+                          const isCollapsed = collapsedGroups.includes(group.address)
+                          const groupLocal = group.address.split("@")[0]
+                          return (
+                            <div key={group.address} className="ml-2 mt-0.5 border-l border-border/70 pl-1.5">
+                              <button
+                                type="button"
+                                onClick={() => toggleGroup(group.address)}
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-muted/60"
+                              >
+                                {isCollapsed ? <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" /> : <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />}
+                                <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${identityHue(group.address)})` }} />
+                                <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" title={group.address}>
+                                  {groupLocal}
+                                </span>
+                                {group.unread > 0 ? (
+                                  <span className="shrink-0 rounded-full bg-primary/12 px-1.5 text-[10px] font-semibold leading-4 text-primary">{group.unread}</span>
+                                ) : null}
+                                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{group.items.length}</span>
+                              </button>
+                              {isCollapsed ? null : group.items.map((message) => renderMessageRow(message, true))}
+                            </div>
+                          )
+                        })}
                   </div>
                 )
               })

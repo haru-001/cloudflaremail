@@ -25,6 +25,44 @@ import {
  * @param {object} options - 选项
  * @returns {Promise<Response|null>} 响应或 null（未匹配）
  */
+/**
+ * 删除单个邮箱（含邮件、R2 原始文件、用户关联），带权限校验
+ * @returns {Promise<{status: number, deleted: boolean}>}
+ */
+async function deleteMailboxByAddress(db, request, options, rawAddress) {
+  const normalized = String(rawAddress || '').trim().toLowerCase();
+  try {
+    const mailboxId = await getMailboxIdByAddress(db, normalized);
+    if (!mailboxId) return { status: 404, deleted: false };
+
+    if (!isStrictAdmin(request, options)) {
+      const payload = getJwtPayload(request, options);
+      if (!payload || payload.role !== 'admin' || !payload.userId) return { status: 403, deleted: false };
+      const own = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1')
+        .bind(Number(payload.userId), mailboxId).all();
+      if (!own?.results?.length) return { status: 403, deleted: false };
+    }
+
+    try { await db.exec('BEGIN'); } catch (_) { }
+    // 同时清理邮件、R2 原始文件和用户关联（移植上游 #76：删除邮箱后不再残留数据）
+    await deleteMessagesWhere(db, options.r2, 'mailbox_id = ?', [mailboxId]);
+    await db.prepare('DELETE FROM user_mailboxes WHERE mailbox_id = ?').bind(mailboxId).run();
+    const deleteResult = await db.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mailboxId).run();
+    try { await db.exec('COMMIT'); } catch (_) { }
+
+    const deleted = (deleteResult?.meta?.changes || 0) > 0;
+    if (deleted) {
+      invalidateMailboxCache(normalized);
+      invalidateSystemStatCache('total_mailboxes');
+    }
+    return { status: 200, deleted };
+  } catch (e) {
+    try { await db.exec('ROLLBACK'); } catch (_) { }
+    console.error('删除邮箱失败:', normalized, e);
+    return { status: 500, deleted: false };
+  }
+}
+
 export async function handleMailboxAdminApi(request, db, url, path, options) {
   const isMock = !!options.mockOnly;
 
@@ -33,38 +71,33 @@ export async function handleMailboxAdminApi(request, db, url, path, options) {
     if (isMock) return errorResponse('演示模式不可删除', 403);
     const raw = url.searchParams.get('address');
     if (!raw) return errorResponse('缺少 address 参数', 400);
-    const normalized = String(raw || '').trim().toLowerCase();
-    try {
-      const mailboxId = await getMailboxIdByAddress(db, normalized);
-      if (!mailboxId) return new Response(JSON.stringify({ success: false, message: '邮箱不存在' }), { status: 404 });
+    const result = await deleteMailboxByAddress(db, request, options, raw);
+    if (result.status === 404) return new Response(JSON.stringify({ success: false, message: '邮箱不存在' }), { status: 404 });
+    if (result.status === 403) return errorResponse('Forbidden', 403);
+    if (result.status === 500) return errorResponse('删除失败', 500);
+    return Response.json({ success: result.deleted, deleted: result.deleted });
+  }
 
-      if (!isStrictAdmin(request, options)) {
-        const payload = getJwtPayload(request, options);
-        if (!payload || payload.role !== 'admin' || !payload.userId) return errorResponse('Forbidden', 403);
-        const own = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1')
-          .bind(Number(payload.userId), mailboxId).all();
-        if (!own?.results?.length) return errorResponse('Forbidden', 403);
-      }
-
-      try { await db.exec('BEGIN'); } catch (_) { }
-      // 同时清理邮件、R2 原始文件和用户关联（移植上游 #76：删除邮箱后不再残留数据）
-      await deleteMessagesWhere(db, options.r2, 'mailbox_id = ?', [mailboxId]);
-      await db.prepare('DELETE FROM user_mailboxes WHERE mailbox_id = ?').bind(mailboxId).run();
-      const deleteResult = await db.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mailboxId).run();
-      try { await db.exec('COMMIT'); } catch (_) { }
-
-      const deleted = (deleteResult?.meta?.changes || 0) > 0;
-
-      if (deleted) {
-        invalidateMailboxCache(normalized);
-        invalidateSystemStatCache('total_mailboxes');
-      }
-
-      return Response.json({ success: deleted, deleted });
-    } catch (e) {
-      try { await db.exec('ROLLBACK'); } catch (_) { }
-      return errorResponse('删除失败', 500);
+  // 批量删除邮箱：{ addresses: [...] }，单次最多 100 个，逐个校验权限，返回每个地址的结果
+  if (path === '/api/mailboxes/batch-delete' && request.method === 'POST') {
+    if (isMock) return errorResponse('演示模式不可删除', 403);
+    let body = {};
+    try { body = await request.json(); } catch (_) { return errorResponse('请求体不是合法 JSON', 400); }
+    const list = Array.isArray(body?.addresses) ? body.addresses : [];
+    const addresses = [...new Set(list.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean))];
+    if (addresses.length === 0) return errorResponse('缺少 addresses 参数或地址列表为空', 400);
+    if (addresses.length > 100) return errorResponse('单次最多删除100个邮箱', 400);
+    const results = [];
+    for (const address of addresses) {
+      const r = await deleteMailboxByAddress(db, request, options, address);
+      results.push({
+        address,
+        success: r.deleted,
+        error: r.deleted ? undefined : r.status === 404 ? '邮箱不存在' : r.status === 403 ? '无权删除' : '删除失败',
+      });
     }
+    const successCount = results.filter((r) => r.success).length;
+    return Response.json({ success: successCount > 0, success_count: successCount, fail_count: results.length - successCount, results });
   }
 
   // 重置邮箱密码

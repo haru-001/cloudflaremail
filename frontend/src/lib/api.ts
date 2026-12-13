@@ -1,4 +1,5 @@
 import type { MailMessage, MailboxRecord, UserRecord } from "@/lib/mock-mail"
+import { htmlToText, isStoredCodePlausible } from "@/lib/code-extractor"
 import { extractCodeFromText } from "@/lib/mail-format"
 
 // 模拟数据按需动态加载，生产包不会在首屏加载它
@@ -173,17 +174,25 @@ function mapEmail(item: ApiEmailListItem, mailbox: string, mode: "inbox" | "sent
     receivedAt: item.received_at ?? item.created_at ?? "",
     content: item.content ?? item.text_content ?? item.html_content ?? item.preview ?? "",
     htmlContent: item.html_content ?? undefined,
-    // 后端只识别纯数字验证码；没识别到时前端按关键字再截取一次（支持字母数字混合）
-    verificationCode:
-      item.verification_code ||
-      (mode === "inbox"
-        ? extractCodeFromText(item.subject, item.preview, item.content ?? item.text_content) || undefined
-        : undefined),
+    verificationCode: mode === "inbox" ? resolveVerificationCode(item) : undefined,
     status: item.status === "delivered" || item.status === "queued" ? item.status : undefined,
     downloadUrl: item.download || undefined,
     isRead: mode === "sent" ? true : Boolean(item.is_read),
     mailbox: item.mailbox ?? mailbox,
   }
+}
+
+/**
+ * 验证码以前端新规则为准：
+ * - 有完整正文（详情）时只信本地识别结果，旧规则写进库的误判（年份、邮编等）会被纠正；
+ * - 只有摘要（列表）时，本地没识别到再用库里的值，并过滤掉明显不像验证码的旧值。
+ */
+function resolveVerificationCode(item: ApiEmailListItem) {
+  const fullText = item.content ?? item.text_content ?? (item.html_content ? htmlToText(item.html_content) : "")
+  const local = extractCodeFromText(item.subject, fullText || item.preview)
+  if (fullText) return local || undefined
+  if (local) return local
+  return isStoredCodePlausible(item.verification_code) ? item.verification_code ?? undefined : undefined
 }
 
 function mapUser(item: ApiUser): UserRecord {
@@ -818,6 +827,20 @@ export async function batchToggleMailboxLogin(addresses: string[], canLogin: boo
       addresses,
       can_login: canLogin ? 1 : 0,
     }),
+  })
+}
+
+/** 批量删除邮箱（含邮件），单次最多 100 个 */
+export async function batchDeleteMailboxes(addresses: string[]) {
+  return requestJson<{
+    success: boolean
+    success_count: number
+    fail_count: number
+    results: Array<{ address: string; success: boolean; error?: string }>
+  }>("/api/mailboxes/batch-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ addresses }),
   })
 }
 

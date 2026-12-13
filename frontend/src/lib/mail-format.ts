@@ -6,6 +6,8 @@
  * D1 的 CURRENT_TIMESTAMP 存的是 UTC 且不带时区（"2026-12-12 09:30:00"），
  * 直接 slice 会把 UTC 时间当本地时间显示。这里统一按 UTC 解析。
  */
+import { extractCode, joinSubjectAndBody } from "@/lib/code-extractor"
+
 export function parseServerDate(value?: string | null): Date | null {
   if (!value) return null
   const raw = value.trim()
@@ -124,47 +126,11 @@ export function buildEmailSrcDoc(html: string, options: { blockRemote?: boolean 
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`
 }
 
-const CODE_KEYWORDS =
-  "(?:验证码|校验码|驗證碼|动态码|動態碼|确认码|確認碼|激活码|安全码|登录码|登入碼|口令|一次性密码|verification code|security code|login code|sign[- ]?in code|one[- ]?time (?:code|password|passcode)|otp|passcode|pin|code)"
-const CODE_SEP = "\\s*(?:is|是|为|為|:|：)?[\\s:：#=\"'“”「」【】\\[\\]()（）]{0,8}"
-const CODE_TOKEN = "([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){3,11})"
-
-function isPlausibleCode(token: string, directlyAfterColon: boolean) {
-  const clean = token.replace(/-/g, "")
-  if (clean.length < 4 || clean.length > 10) return false
-  const hasDigit = /\d/.test(clean)
-  const isNumeric = /^\d+$/.test(clean)
-  if (isNumeric && clean.length === 4 && /^(19|20)\d{2}$/.test(clean) && !directlyAfterColon) return false
-  if (isNumeric) return true
-  if (hasDigit) {
-    // 字母数字混合：必须紧跟「是 / 为 / is / 冒号」且为大写，避免把「Use code SAVE20」这类优惠码当成验证码
-    return directlyAfterColon && clean === clean.toUpperCase()
-  }
-  // 纯字母验证码（如 KDJFHE）只接受紧跟在冒号后、全大写的
-  return directlyAfterColon && /^[A-Z]{4,8}$/.test(clean)
-}
-
 /**
- * 前端兜底的验证码提取：后端只识别纯数字验证码，这里补上「关键字 + 字母数字混合」的情况，
- * 例如「Steam 令牌验证码为 9KX2P」「Your code: AB12-CD34」。后端已识别的值优先。
+ * 前端验证码提取：与后端 src/email/codeExtractor.js 同一套规则（移植自 cloudflare_temp_email）。
+ * 传入主题、正文等片段，HTML 片段请先用 htmlToText 转换。
  */
 export function extractCodeFromText(...parts: Array<string | undefined | null>) {
-  const text = parts
-    .filter(Boolean)
-    .join(" \n ")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, " ")
-    .slice(0, 6000)
-  if (!text.trim()) return ""
-  const forward = new RegExp(`(?<![A-Za-z])${CODE_KEYWORDS}(?![A-Za-z])(${CODE_SEP})${CODE_TOKEN}`, "gi")
-  for (const match of text.matchAll(forward)) {
-    const sep = match[1] ?? ""
-    const token = match[2] ?? ""
-    if (isPlausibleCode(token, /[:：是为為]|\bis\b/i.test(sep))) return token
-  }
-  // 「123456 是你的验证码」「482913 is your code」
-  const backward = new RegExp(`(?<![A-Za-z0-9])(\\d{4,8})(?![A-Za-z0-9])[\\s,，]{0,3}(?:是|为|is|為)?[^\\n]{0,12}?${CODE_KEYWORDS}`, "i")
-  const m = text.match(backward)
-  if (m && isPlausibleCode(m[1], false)) return m[1]
-  return ""
+  const [subject, ...rest] = parts
+  return extractCode(joinSubjectAndBody(subject ?? undefined, rest.filter(Boolean).join("\n\n"))) ?? ""
 }
