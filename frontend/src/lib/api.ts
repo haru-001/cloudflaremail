@@ -553,6 +553,21 @@ export async function searchInbox(q: string, limit = 60) {
   return (items ?? []).map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
 }
 
+/** 名下每个邮箱的未读数（只含有未读的邮箱） */
+export async function fetchUnreadCounts() {
+  const rows = await requestJson<Array<{ mailbox: string; unread: number }>>("/api/emails/unread-counts")
+  return new Map((rows ?? []).map((row) => [String(row.mailbox).toLowerCase(), Number(row.unread) || 0]))
+}
+
+/** 一键已读：mailbox 为空时处理名下全部邮箱 */
+export async function markAllRead(mailbox?: string) {
+  return requestJson<{ success: boolean; updated: number }>("/api/emails/mark-read", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(mailbox ? { mailbox } : {}),
+  })
+}
+
 export type MailboxShare = { url: string; token: string; mailbox: string; expires_at: string }
 
 /** 生成邮箱只读分享链接，expiresIn 为秒数（10 分钟 ~ 7 天） */

@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, Search, Star } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Layers, Search, Star } from "lucide-react"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
@@ -27,12 +27,15 @@ export function MailboxPicker({
   unreadByMailbox,
   placeholder = "选择邮箱",
   className = "",
+  allOption,
 }: {
   mailboxes: MailboxRecord[]
   value: string
   onChange: (address: string) => void
   unreadByMailbox?: Map<string, number>
   placeholder?: string
+  /** 顶部「全部邮箱」选项：selected 时按钮显示「全部邮箱」 */
+  allOption?: { selected: boolean; unread: number; onSelect: () => void }
   className?: string
 }) {
   const [open, setOpen] = useState(false)
@@ -132,7 +135,17 @@ export function MailboxPicker({
         aria-expanded={open}
         title={value}
       >
-        {value ? (
+        {allOption?.selected ? (
+          <>
+            <Layers className="h-4 w-4 shrink-0 text-primary" />
+            <span className="min-w-0 flex-1 truncate font-medium text-foreground">全部邮箱</span>
+            {allOption.unread > 0 ? (
+              <span className="shrink-0 rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">
+                {allOption.unread > 99 ? "99+" : allOption.unread}
+              </span>
+            ) : null}
+          </>
+        ) : value ? (
           <>
             <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${identityHue(value)})` }} />
             <span className="min-w-0 flex-1 truncate">
@@ -167,6 +180,29 @@ export function MailboxPicker({
             </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5" role="listbox">
+            {allOption && !searching ? (
+              <button
+                type="button"
+                role="option"
+                aria-selected={allOption.selected}
+                onClick={() => {
+                  allOption.onSelect()
+                  setOpen(false)
+                }}
+                className={`mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] transition ${
+                  allOption.selected ? "bg-primary/10 text-foreground" : "text-foreground/85 hover:bg-muted"
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="min-w-0 flex-1 font-medium">全部邮箱</span>
+                {allOption.unread > 0 ? (
+                  <span className="shrink-0 rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">
+                    {allOption.unread} 未读
+                  </span>
+                ) : null}
+                {allOption.selected ? <Check className="h-3.5 w-3.5 shrink-0 text-primary" /> : null}
+              </button>
+            ) : null}
             {groups.length === 0 ? (
               <div className="px-3 py-6 text-center text-xs text-muted-foreground">没有匹配的邮箱</div>
             ) : (
@@ -191,7 +227,7 @@ export function MailboxPicker({
                     {isCollapsed
                       ? null
                       : group.items.map((mailbox) => {
-                          const active = mailbox.address === value
+                          const active = !allOption?.selected && mailbox.address === value
                           const count = unreadByMailbox?.get(mailbox.address) ?? 0
                           return (
                             <button

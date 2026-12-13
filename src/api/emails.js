@@ -187,6 +187,17 @@ function buildSampleSentEntries(mailbox) {
  * @param {object} options - 选项
  * @returns {Promise<Response|null>} 响应或 null（未匹配）
  */
+/** 当前请求对应的用户 id；根令牌（无 userId）时回落到管理员账号 */
+async function resolveOwnerUserId(db, request, options, ctx) {
+  let uid = ctx.userId;
+  if (!uid && isStrictAdmin(request, options)) {
+    const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
+      .bind(String(options?.adminName || 'admin').toLowerCase()).first();
+    uid = Number(row?.id || 0);
+  }
+  return uid;
+}
+
 export async function handleEmailsApi(request, db, url, path, options) {
   const isMock = !!options.mockOnly;
   const isMailboxOnly = !!options.mailboxOnly;
@@ -347,6 +358,76 @@ export async function handleEmailsApi(request, db, url, path, options) {
     } catch (e) {
       console.error('搜索邮件失败:', e);
       return errorResponse('搜索失败', 500);
+    }
+  }
+
+  // 未读统计：名下每个邮箱的未读数（只返回有未读的邮箱）
+  if (path === '/api/emails/unread-counts' && request.method === 'GET') {
+    if (isMock) return Response.json([{ mailbox: 'demo@example.com', unread: 2 }]);
+    try {
+      const ctx = getAuthContext(request, options);
+      if (isMailboxOnly) {
+        if (!ctx.mailboxId) return Response.json([]);
+        const row = await db.prepare(`
+          SELECT mb.address AS mailbox, COUNT(m.id) AS unread
+          FROM mailboxes mb JOIN messages m ON m.mailbox_id = mb.id
+          WHERE mb.id = ? AND m.is_read = 0
+          GROUP BY mb.address
+        `).bind(ctx.mailboxId).first();
+        return Response.json(row ? [row] : []);
+      }
+      const uid = await resolveOwnerUserId(db, request, options, ctx);
+      if (!uid) return Response.json([]);
+      const { results } = await db.prepare(`
+        SELECT mb.address AS mailbox, COUNT(m.id) AS unread
+        FROM user_mailboxes um
+        JOIN messages m ON m.mailbox_id = um.mailbox_id
+        JOIN mailboxes mb ON mb.id = um.mailbox_id
+        WHERE um.user_id = ? AND m.is_read = 0
+        GROUP BY mb.address
+        ORDER BY unread DESC
+      `).bind(uid).all();
+      return Response.json(results || []);
+    } catch (e) {
+      console.error('统计未读失败:', e);
+      return errorResponse('统计未读失败', 500);
+    }
+  }
+
+  // 一键已读：body.mailbox 为空时把名下所有邮箱标为已读，否则只处理这个邮箱
+  if (path === '/api/emails/mark-read' && request.method === 'POST') {
+    if (isMock) return Response.json({ success: true, updated: 0 });
+    try {
+      let body = {};
+      try { body = await request.json(); } catch (_) { body = {}; }
+      const address = String(body?.mailbox || '').trim().toLowerCase();
+      const ctx = getAuthContext(request, options);
+      if (isMailboxOnly) {
+        if (!ctx.mailboxId) return errorResponse('无权访问', 403);
+        const r = await db.prepare('UPDATE messages SET is_read = 1 WHERE mailbox_id = ? AND is_read = 0')
+          .bind(ctx.mailboxId).run();
+        return Response.json({ success: true, updated: r?.meta?.changes || 0 });
+      }
+      const uid = await resolveOwnerUserId(db, request, options, ctx);
+      if (!uid) return Response.json({ success: true, updated: 0 });
+      let r;
+      if (address) {
+        const owned = await db.prepare(`
+          SELECT um.mailbox_id AS id FROM user_mailboxes um JOIN mailboxes mb ON mb.id = um.mailbox_id
+          WHERE um.user_id = ? AND mb.address = ? LIMIT 1
+        `).bind(uid, address).first();
+        if (!owned) return errorResponse('无权访问此邮箱', 403);
+        r = await db.prepare('UPDATE messages SET is_read = 1 WHERE mailbox_id = ? AND is_read = 0').bind(owned.id).run();
+      } else {
+        r = await db.prepare(`
+          UPDATE messages SET is_read = 1
+          WHERE is_read = 0 AND mailbox_id IN (SELECT mailbox_id FROM user_mailboxes WHERE user_id = ?)
+        `).bind(uid).run();
+      }
+      return Response.json({ success: true, updated: r?.meta?.changes || 0 });
+    } catch (e) {
+      console.error('一键已读失败:', e);
+      return errorResponse('操作失败', 500);
     }
   }
 

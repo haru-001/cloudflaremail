@@ -4,6 +4,7 @@ import {
   AtSign,
   Bell,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Download,
@@ -75,7 +76,9 @@ import {
   fetchRecentInbox,
   fetchSent,
   fetchSentDetail,
+  fetchUnreadCounts,
   getErrorMessage,
+  markAllRead,
   searchInbox,
   unsubscribeEmail,
   getInboxEmailDownloadUrl,
@@ -315,7 +318,7 @@ export function DashboardPage() {
       .map(([address, value]) => ({ address, ...value }))
       .sort((a, b) => b.unread - a.unread || b.total - a.total || a.address.localeCompare(b.address))
   }, [recentQuery.data])
-  const unreadByMailbox = useMemo(
+  const localUnreadByMailbox = useMemo(
     () => new Map(mailboxFilterOptions.map((option) => [option.address, option.unread])),
     [mailboxFilterOptions],
   )
@@ -356,13 +359,6 @@ export function DashboardPage() {
     setCollapsedGroups((current) =>
       current.includes(address) ? current.filter((item) => item !== address) : [...current, address],
     )
-  const toggleMailboxFilter = (address: string) => {
-    setSelectedEmailId(null)
-    setMailboxFilter((current) =>
-      current.includes(address) ? current.filter((item) => item !== address) : [...current, address],
-    )
-  }
-
   const visibleMessages = useMemo(() => {
     const keyword = search.trim().toLowerCase()
     // 收件视图搜索：优先用服务端结果；请求返回前先用本地已加载的邮件过滤
@@ -426,14 +422,60 @@ export function DashboardPage() {
 
   const detailLoading = isInbox ? selectedInboxDetailQuery.isLoading : selectedSentDetailQuery.isLoading
   const listQuery = activeTab === "all" ? recentQuery : activeTab === "inbox" ? inboxQuery : sentQuery
-  const inboxUnreadCount = useMemo(
+  const localInboxUnread = useMemo(
     () => (inboxQuery.data ?? []).filter((message) => !message.isRead).length,
     [inboxQuery.data],
   )
-  const recentUnreadCount = useMemo(
+  const localRecentUnread = useMemo(
     () => (recentQuery.data ?? []).filter((message) => !message.isRead).length,
     [recentQuery.data],
   )
+  // 每个邮箱的真实未读数（服务端统计，不受「最近 60 封」限制）；列表有变化时自动重新统计
+  const unreadCountsQuery = useQuery({
+    queryKey: ["unread-counts", localRecentUnread, recentQuery.data?.[0]?.id ?? 0],
+    queryFn: fetchUnreadCounts,
+    enabled: session?.role !== "guest",
+    placeholderData: (previous) => previous,
+    staleTime: 10_000,
+    retry: false,
+  })
+  const unreadByMailbox = unreadCountsQuery.data ?? localUnreadByMailbox
+  const recentUnreadCount = unreadCountsQuery.data
+    ? [...unreadCountsQuery.data.values()].reduce((sum, value) => sum + value, 0)
+    : localRecentUnread
+  const inboxUnreadCount = unreadCountsQuery.data ? unreadCountsQuery.data.get(currentMailbox) ?? 0 : localInboxUnread
+  // 未读分布：有未读的邮箱按未读数排序，点击跳到对应邮箱
+  const unreadMailboxes = useMemo(
+    () =>
+      [...unreadByMailbox.entries()]
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
+    [unreadByMailbox],
+  )
+  const [markingRead, setMarkingRead] = useState(false)
+  const [showAllUnreadChips, setShowAllUnreadChips] = useState(false)
+  const handleMarkAllRead = async (mailbox?: string) => {
+    try {
+      setMarkingRead(true)
+      const result = await markAllRead(mailbox)
+      const markRead = (messages?: MailMessage[]) =>
+        messages?.map((message) =>
+          !mailbox || message.mailbox === mailbox ? { ...message, isRead: true } : message,
+        )
+      queryClient.setQueryData<MailMessage[]>(["recent-inbox"], markRead)
+      if (mailbox) queryClient.setQueryData<MailMessage[]>(["inbox", mailbox], markRead)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["unread-counts"] }),
+        queryClient.invalidateQueries({ queryKey: ["inbox"] }),
+        queryClient.invalidateQueries({ queryKey: ["recent-inbox"] }),
+      ])
+      toast.success(result.updated > 0 ? `已将 ${result.updated} 封邮件标为已读` : "没有未读邮件")
+    } catch (error) {
+      toast.error(getErrorMessage(error, "操作失败，请稍后再试"))
+    } finally {
+      setMarkingRead(false)
+    }
+  }
   const unreadCount = activeTab === "inbox" ? inboxUnreadCount : recentUnreadCount
 
   // 新邮件到达时给出提示和系统通知，并把新到的邮件标成「新」（仅在已加载过一次之后）
@@ -561,6 +603,18 @@ export function DashboardPage() {
     if (!address) return
     selectMailbox(address)
     changeTab("inbox")
+  }
+  // 邮箱选择器：选了某个邮箱就只看这个邮箱（发件视图保持发件），选「全部邮箱」回到聚合视图
+  const pickMailbox = (address: string) => {
+    if (!address) return
+    selectMailbox(address)
+    if (activeTab === "sent") return
+    changeTab("inbox")
+  }
+  const pickerAllOption = {
+    selected: activeTab === "all",
+    unread: recentUnreadCount,
+    onSelect: () => changeTab("all"),
   }
 
   const selectEmail = (id: number) => {
@@ -876,11 +930,16 @@ export function DashboardPage() {
   }, [])
   const [dismissedCodeId, setDismissedCodeId] = useState<number | null>(null)
   const latestCodeMessage = useMemo(() => {
-    const found = (recentQuery.data ?? []).find((message) => message.verificationCode)
+    // 选了单个邮箱时只看这个邮箱的验证码；「全部」视图看所有邮箱
+    const source =
+      activeTab === "all"
+        ? recentQuery.data ?? []
+        : [...(recentQuery.data ?? []).filter((message) => message.mailbox === currentMailbox), ...(inboxQuery.data ?? [])]
+    const found = source.find((message) => message.verificationCode)
     if (!found) return null
     const time = parseServerDate(found.receivedAt)?.getTime() ?? 0
     return nowTick - time <= 10 * 60_000 ? found : null
-  }, [recentQuery.data, nowTick])
+  }, [activeTab, currentMailbox, inboxQuery.data, recentQuery.data, nowTick])
   const latestCodeMinutes = latestCodeMessage
     ? Math.max(0, Math.floor((nowTick - (parseServerDate(latestCodeMessage.receivedAt)?.getTime() ?? nowTick)) / 60_000))
     : 0
@@ -1267,8 +1326,9 @@ export function DashboardPage() {
             <MailboxPicker
               mailboxes={mailboxes}
               value={currentMailbox}
-              onChange={selectMailbox}
+              onChange={pickMailbox}
               unreadByMailbox={unreadByMailbox}
+              allOption={pickerAllOption}
               placeholder={mailboxesLoading ? "邮箱加载中..." : "选择邮箱"}
             />
             <div className="flex items-center gap-2">
@@ -1347,72 +1407,91 @@ export function DashboardPage() {
             </TabsTrigger>
           </TabsList>
         </Tabs>
-        {activeTab === "all" && mailboxFilterOptions.length > 1 ? (
+        {activeTab !== "sent" ? (
           <div className="mt-2.5 flex items-center gap-1.5">
+            {activeTab === "all" && mailboxes.length > 1 ? (
             <div className="inline-flex shrink-0 rounded-lg bg-secondary p-0.5">
-              {(
-                [
-                  { mode: "timeline", icon: <List className="h-3.5 w-3.5" />, label: "按时间" },
-                  { mode: "grouped", icon: <Layers className="h-3.5 w-3.5" />, label: "按邮箱分组" },
-                ] as const
-              ).map((item) => (
-                <Tooltip key={item.mode}>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      onClick={() => changeListMode(item.mode)}
-                      aria-label={item.label}
-                      className={`flex size-6 items-center justify-center rounded-md transition ${
-                        listMode === item.mode ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {item.icon}
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" sideOffset={6}>{item.label}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
-          <div className="-mr-3 flex min-w-0 flex-1 gap-1.5 overflow-x-auto pr-6 pb-0.5 [mask-image:linear-gradient(to_right,black_calc(100%-28px),transparent)] [scrollbar-width:none]">
-            <button
-              type="button"
-              onClick={() => {
-                setMailboxFilter([])
-                setSelectedEmailId(null)
-              }}
-              className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                mailboxFilter.length === 0
-                  ? "border-primary/30 bg-primary text-primary-foreground"
-                  : "border-border text-muted-foreground hover:bg-muted"
-              }`}
-            >
-              全部邮箱
-            </button>
-            {mailboxFilterOptions.map((option) => {
-              const active = mailboxFilter.includes(option.address)
-              const hue = identityHue(option.address)
+                {(
+                  [
+                    { mode: "timeline", icon: <List className="h-3.5 w-3.5" />, label: "按时间" },
+                    { mode: "grouped", icon: <Layers className="h-3.5 w-3.5" />, label: "按邮箱分组" },
+                  ] as const
+                ).map((item) => (
+                  <Tooltip key={item.mode}>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => changeListMode(item.mode)}
+                        aria-label={item.label}
+                        className={`flex size-6 items-center justify-center rounded-md transition ${
+                          listMode === item.mode ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {item.icon}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" sideOffset={6}>{item.label}</TooltipContent>
+                  </Tooltip>
+                ))}
+              </div>
+            ) : null}
+            <span className="min-w-0 flex-1 truncate px-1 text-[11px] text-muted-foreground">
+              {activeTab === "all"
+                ? recentUnreadCount > 0
+                  ? `${unreadMailboxes.length} 个邮箱共 ${recentUnreadCount} 封未读`
+                  : "所有邮箱都已读"
+                : inboxUnreadCount > 0
+                  ? `这个邮箱有 ${inboxUnreadCount} 封未读`
+                  : "这个邮箱没有未读邮件"}
+            </span>
+            {(activeTab === "all" ? recentUnreadCount : inboxUnreadCount) > 0 ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 shrink-0 gap-1 rounded-lg px-2 text-[11px]"
+                    disabled={markingRead}
+                    onClick={() => void handleMarkAllRead(activeTab === "all" ? undefined : currentMailbox)}
+                  >
+                    {markingRead ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCheck className="h-3.5 w-3.5" />}
+                    全部已读
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" sideOffset={6}>
+                  {activeTab === "all" ? "把所有邮箱的未读邮件标为已读" : "把这个邮箱的未读邮件标为已读"}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+          </div>
+        ) : null}
+        {activeTab === "all" && unreadMailboxes.length > 0 ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {(showAllUnreadChips ? unreadMailboxes : unreadMailboxes.slice(0, 5)).map(([address, count]) => {
+              const hue = identityHue(address)
               return (
                 <button
-                  key={option.address}
+                  key={address}
                   type="button"
-                  title={option.address}
-                  onClick={() => toggleMailboxFilter(option.address)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? "border-[oklch(0.62_0.14_var(--chip-hue)/0.5)] bg-[oklch(0.68_0.14_var(--chip-hue)/0.16)] text-foreground"
-                      : "border-border text-muted-foreground hover:bg-muted"
-                  }`}
-                  style={{ "--chip-hue": hue } as React.CSSProperties}
+                  title={`${address} · ${count} 封未读，点击查看`}
+                  onClick={() => focusMailbox(address)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-foreground/85 transition hover:border-primary/40 hover:bg-primary/5"
                 >
-                  <span className="size-1.5 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${hue})` }} />
-                  {option.address.split("@")[0]}
-                  <span className={option.unread > 0 ? "text-primary" : "opacity-60"}>
-                    {option.unread > 0 ? option.unread : option.total}
-                  </span>
+                  <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${hue})` }} />
+                  <span className="max-w-[120px] truncate">{address.split("@")[0]}</span>
+                  <span className="shrink-0 font-semibold text-primary">{count}</span>
                 </button>
               )
             })}
-          </div>
+            {unreadMailboxes.length > 5 ? (
+              <button
+                type="button"
+                onClick={() => setShowAllUnreadChips((value) => !value)}
+                className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
+              >
+                {showAllUnreadChips ? "收起" : `+${unreadMailboxes.length - 5} 个`}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -2228,8 +2307,9 @@ export function DashboardPage() {
                 <MailboxPicker
               mailboxes={mailboxes}
               value={currentMailbox}
-              onChange={selectMailbox}
+              onChange={pickMailbox}
               unreadByMailbox={unreadByMailbox}
+              allOption={pickerAllOption}
               placeholder={mailboxesLoading ? "邮箱加载中..." : "选择邮箱"}
             />
                 <Button

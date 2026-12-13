@@ -222,6 +222,8 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | `DELETE /api/mailboxes?address=xxx` | 删除邮箱及其所有邮件 |
 | `POST /api/send` | 发信：`{"from":"a@example.com","to":"b@x.com","subject":"hi","text":"..."}`（需要 Resend）|
 | `GET /api/emails/search?q=github&limit=50` | 在名下所有邮箱里搜索 |
+| `GET /api/emails/unread-counts` | 名下每个邮箱的未读数：`[{"mailbox","unread"}]`（只含有未读的邮箱）|
+| `POST /api/emails/mark-read` | 一键已读：`{"mailbox":"x@example.com"}` 只处理这个邮箱，传 `{}` 处理名下全部 → `{"updated":N}` |
 | `POST /api/email/:id/unsubscribe` | 退订：支持一键退订时由服务器提交，否则返回退订链接 / mailto |
 | `GET /api/email/:id/headers` | 原始邮件头（只读取 .eml 前 64KB）：`{"headers":[{"name","value"}],"raw":"..."}` |
 | `POST /api/mailboxes/share` | 生成只读分享链接：`{"address":"x@example.com","expiresIn":86400}` → `{"url","token","expires_at"}`（600 秒 ~ 7 天）|
