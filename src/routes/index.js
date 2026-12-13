@@ -19,6 +19,19 @@ export function createRouter() {
   // =================== 认证相关路由 ===================
   router.post('/api/login', async (context) => {
     const { request, env, ctx } = context;
+
+    // 登录限速：使用 Workers Rate Limiting 绑定（wrangler.toml 中的 LOGIN_LIMITER），按 IP 计数，跨实例生效
+    // 未配置绑定时跳过，不影响登录
+    if (env.LOGIN_LIMITER && typeof env.LOGIN_LIMITER.limit === 'function') {
+      try {
+        const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+        const { success } = await env.LOGIN_LIMITER.limit({ key: `login:${ip}` });
+        if (!success) {
+          return new Response('登录尝试过于频繁，请稍后再试', { status: 429, headers: { 'Retry-After': '60' } });
+        }
+      } catch (_) { }
+    }
+
     let DB;
     try {
       DB = await getDatabaseWithValidation(env);
@@ -165,8 +178,20 @@ export function createRouter() {
       authenticated: true,
       role: authPayload.role || 'admin',
       username: authPayload.username || '',
-      strictAdmin
+      strictAdmin,
+      can_send: 0
     };
+
+    // 返回发件权限，前端据此决定是否显示「写邮件」
+    if (authPayload.role === 'admin') {
+      response.can_send = 1;
+    } else if (authPayload.role === 'user' && authPayload.userId) {
+      try {
+        const DB = await getDatabaseWithValidation(env);
+        const row = await DB.prepare('SELECT can_send FROM users WHERE id = ? LIMIT 1').bind(Number(authPayload.userId)).first();
+        response.can_send = row?.can_send ? 1 : 0;
+      } catch (_) { }
+    }
 
     // 邮箱用户返回邮箱地址
     if (authPayload.role === 'mailbox' && authPayload.mailboxAddress) {

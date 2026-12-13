@@ -5,6 +5,9 @@ import { navigate, usePathname } from "@/lib/navigation"
 const AdminPage = lazy(() =>
   import("@/pages/admin-page").then((module) => ({ default: module.AdminPage })),
 )
+const CreatePage = lazy(() =>
+  import("@/pages/create-page").then((module) => ({ default: module.CreatePage })),
+)
 const DashboardPage = lazy(() =>
   import("@/pages/dashboard-page").then((module) => ({ default: module.DashboardPage })),
 )
@@ -65,6 +68,12 @@ function AppRouter() {
 
     if (session && (pathname === "/login" || pathname === "/")) {
       navigate("/app")
+      return
+    }
+
+    // 邮箱登录账号不能新建邮箱
+    if (session?.role === "mailbox" && pathname === "/create") {
+      navigate("/app")
     }
   }, [pathname, session, sessionReady])
 
@@ -90,6 +99,16 @@ function AppRouter() {
       return (
         <Suspense fallback={<AppFallback />}>
           <DashboardPage />
+        </Suspense>
+      )
+    case "/create":
+      // 邮箱登录账号不能新建邮箱，直接回控制台
+      if (session?.role === "mailbox") {
+        return null
+      }
+      return (
+        <Suspense fallback={<AppFallback />}>
+          <CreatePage />
         </Suspense>
       )
     case "/mailboxes":

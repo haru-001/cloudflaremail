@@ -42,6 +42,7 @@ type ApiMailbox = {
   forward_to?: string | null
   forwardTo?: string | null
   category?: "personal" | "team" | "campaign"
+  expires_at?: string | null
 }
 
 type ApiEmailListItem = {
@@ -60,6 +61,7 @@ type ApiEmailListItem = {
   text_content?: string
   status?: "delivered" | "queued" | "canceled"
   download?: string
+  mailbox?: string
 }
 
 type ApiUser = {
@@ -149,6 +151,7 @@ function mapMailbox(item: ApiMailbox): MailboxRecord {
     isPinned: Boolean(item.is_pinned ?? item.isPinned),
     canLogin: Boolean(item.can_login ?? item.canLogin),
     forwardTo: item.forward_to ?? item.forwardTo ?? null,
+    expiresAt: item.expires_at ?? null,
     category:
       item.category ??
       (address.includes("icloud")
@@ -173,6 +176,7 @@ function mapEmail(item: ApiEmailListItem, mailbox: string, mode: "inbox" | "sent
     status: item.status === "delivered" || item.status === "queued" ? item.status : undefined,
     downloadUrl: item.download || undefined,
     isRead: mode === "sent" ? true : Boolean(item.is_read),
+    mailbox: item.mailbox ?? mailbox,
   }
 }
 
@@ -333,14 +337,17 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
   }
 }
 
-export async function generateMailbox(length: number, domainIndex: number) {
-  return requestJson<{ email: string; expires: number }>(
-    `/api/generate?length=${length}&domainIndex=${domainIndex}`,
-  )
+type CreatedMailboxResponse = { email: string; expires: number | null; expires_at?: string | null }
+
+/** expiresIn：有效期秒数，0 = 永久 */
+export async function generateMailbox(length: number, domainIndex: number, expiresIn = 0) {
+  const params = new URLSearchParams({ length: String(length), domainIndex: String(domainIndex) })
+  if (expiresIn > 0) params.set("expiresIn", String(expiresIn))
+  return requestJson<CreatedMailboxResponse>(`/api/generate?${params.toString()}`)
 }
 
-export async function createMailbox(local: string, domainIndex: number) {
-  return requestJson<{ email: string; expires: number }>("/api/create", {
+export async function createMailbox(local: string, domainIndex: number, expiresIn = 0) {
+  return requestJson<CreatedMailboxResponse>("/api/create", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -348,6 +355,7 @@ export async function createMailbox(local: string, domainIndex: number) {
     body: JSON.stringify({
       local,
       domainIndex,
+      ...(expiresIn > 0 ? { expiresIn } : {}),
     }),
   })
 }
@@ -388,6 +396,28 @@ export async function fetchInbox(mailbox: string) {
     // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
     if (!import.meta.env.DEV) throw error
     return fetchMockInbox(mailbox)
+  }
+}
+
+/** 全部收件：当前账号名下所有邮箱的最新邮件，每封带收件邮箱地址 */
+export async function fetchRecentInbox(fallbackMailboxes: string[] = [], limit = 60) {
+  try {
+    const list = await requestJson<ApiEmailListItem[]>(`/api/emails/recent?limit=${limit}`)
+    return list.map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
+  } catch (error) {
+    if (!import.meta.env.DEV) throw error
+    const groups = await Promise.all(
+      fallbackMailboxes.slice(0, 4).map(async (mailbox, index) =>
+        (await fetchMockInbox(mailbox)).map((message) => ({
+          ...message,
+          id: message.id + index * 10000,
+          mailbox,
+        })),
+      ),
+    )
+    return groups
+      .flat()
+      .sort((a, b) => String(b.receivedAt).localeCompare(String(a.receivedAt)))
   }
 }
 

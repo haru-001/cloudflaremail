@@ -23,9 +23,13 @@ export function extractEmail(addr) {
  */
 export function generateRandomId(length = 8) {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  // 长度限制在 1-32；使用 crypto 随机数，避免 Math.random 可预测
+  const size = Math.max(1, Math.min(32, Math.floor(Number(length) || 8)));
+  const bytes = new Uint8Array(size);
+  crypto.getRandomValues(bytes);
   let result = '';
-  for (let i = 0; i < length; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (let i = 0; i < size; i++) {
+    result += chars.charAt(bytes[i] % chars.length);
   }
   return result;
 }

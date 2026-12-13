@@ -1,0 +1,17 @@
+{
+  "name": "cloudflaremail",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "cd frontend && pnpm install && pnpm build",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test:code": "node src/test/test_code_extraction.js"
+  },
+  "dependencies": {
+    "postal-mime": "^2.7.6"
+  },
+  "devDependencies": {
+    "wrangler": "^4.40.0"
+  }
+}

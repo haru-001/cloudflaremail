@@ -30,7 +30,7 @@ async function enforceResourceAccess(request, db, url, path, options) {
   const deny = () => errorResponse('无权访问该邮箱或邮件', 403);
 
   // 按邮箱参数访问：收件列表 / 清空收件
-  if (path === '/api/emails' && (method === 'GET' || method === 'DELETE')) {
+  if ((path === '/api/emails' && (method === 'GET' || method === 'DELETE')) || (path === '/api/emails/latest' && method === 'GET')) {
     const mailbox = url.searchParams.get('mailbox');
     if (!mailbox) return null; // 由业务处理器返回 400
     const access = await getMailboxAccess(db, request, options, { address: mailbox });

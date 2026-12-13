@@ -209,20 +209,15 @@ export async function verifyJwtWithCache(JWT_TOKEN, cookieHeader) {
  * @param {string} JWT_TOKEN - JWT密钥令牌
  * @returns {object|null} 超级管理员权限对象
  */
-export function checkRootAdminOverride(request, JWT_TOKEN) {
+export function checkRootAdminOverride(request, rootToken) {
   try {
-    if (!JWT_TOKEN) return null;
+    if (!rootToken) return null;
     const auth = request.headers.get('Authorization') || request.headers.get('authorization') || '';
     const xToken = request.headers.get('X-Admin-Token') || request.headers.get('x-admin-token') || '';
-    let urlToken = '';
-    try {
-      const u = new URL(request.url);
-      urlToken = u.searchParams.get('admin_token') || '';
-    } catch (_) { }
+    // 不再接受 ?admin_token= 形式：URL 会进入访问日志、浏览器历史和 Referer，容易泄露根令牌
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    if (bearer && timingSafeEqual(bearer, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
-    if (xToken && timingSafeEqual(xToken, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
-    if (urlToken && timingSafeEqual(urlToken, JWT_TOKEN)) return { role: 'admin', username: '__root__', userId: 0 };
+    if (bearer && timingSafeEqual(bearer, rootToken)) return { role: 'admin', username: '__root__', userId: 0 };
+    if (xToken && timingSafeEqual(xToken, rootToken)) return { role: 'admin', username: '__root__', userId: 0 };
     return null;
   } catch (_) {
     return null;
@@ -235,8 +230,8 @@ export function checkRootAdminOverride(request, JWT_TOKEN) {
  * @param {string} JWT_TOKEN - JWT密钥令牌
  * @returns {Promise<object|false>} 认证负载对象
  */
-export async function resolveAuthPayload(request, JWT_TOKEN) {
-  const root = checkRootAdminOverride(request, JWT_TOKEN);
+export async function resolveAuthPayload(request, JWT_TOKEN, ADMIN_TOKEN = '') {
+  const root = checkRootAdminOverride(request, ADMIN_TOKEN || JWT_TOKEN);
   if (root) return root;
   return await verifyJwtWithCache(JWT_TOKEN, request.headers.get('Cookie') || '');
 }
@@ -256,7 +251,10 @@ export async function authMiddleware(context) {
   }
 
   const JWT_TOKEN = String(env.JWT_TOKEN || env.JWT_SECRET || '').trim();
-  const root = checkRootAdminOverride(request, JWT_TOKEN);
+  // API 根令牌：优先用独立的 ADMIN_TOKEN；未配置时兼容旧行为，继续接受 JWT_TOKEN
+  // 建议配置 ADMIN_TOKEN，这样会话签名密钥（JWT_TOKEN）就不必出现在任何脚本或请求头里
+  const ROOT_TOKEN = String(env.ADMIN_TOKEN || '').trim() || JWT_TOKEN;
+  const root = checkRootAdminOverride(request, ROOT_TOKEN);
   if (root) {
     context.authPayload = root;
     return null;

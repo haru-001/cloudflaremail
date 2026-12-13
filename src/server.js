@@ -17,12 +17,28 @@ import { extractEmail } from './utils/common.js';
 import { forwardByLocalPart, forwardByMailboxConfig } from './email/forwarder.js';
 import { parseEmailBody, extractVerificationCode } from './email/parser.js';
 import { getForwardTarget } from './db/mailboxes.js';
+import { runScheduledCleanup } from './db/cleanup.js';
 
 // 路由器在模块级别只构建一次，Worker 实例内所有请求复用（原先每个请求都会重新注册全部路由）
 const router = createRouter();
 router.use(authMiddleware);
 
 export default {
+  /**
+   * 定时任务处理器：清理过期邮件和过期邮箱（见 wrangler.toml 的 [triggers]）
+   */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      try {
+        const DB = await getInitializedDatabase(env);
+        const stats = await runScheduledCleanup(DB, env);
+        console.log('定时清理完成:', JSON.stringify(stats));
+      } catch (e) {
+        console.error('定时清理失败:', e?.message || e);
+      }
+    })());
+  },
+
   /**
    * HTTP请求处理器
    * @param {Request} request - HTTP请求对象
@@ -111,11 +127,11 @@ export default {
       try {
         const resp = new Response(message.raw);
         rawBuffer = await resp.arrayBuffer();
-        const rawText = await new Response(rawBuffer).text();
-        const parsed = parseEmailBody(rawText);
+        // 直接把字节交给 postal-mime，按邮件声明的字符集解码（先转 UTF-8 文本会导致 GBK 等编码乱码）
+        const parsed = await parseEmailBody(rawBuffer);
         textContent = parsed.text || '';
         htmlContent = parsed.html || '';
-        if (!textContent && !htmlContent) textContent = (rawText || '').slice(0, 100000);
+        if (!textContent && !htmlContent) textContent = new TextDecoder().decode(rawBuffer).slice(0, 100000);
       } catch (_) {
         textContent = '';
         htmlContent = '';
@@ -127,6 +143,7 @@ export default {
       // 存储到 R2
       const r2 = env.MAIL_EML;
       let objectKey = '';
+      let storedInR2 = false;
       try {
         const now = new Date();
         const y = now.getUTCFullYear();
@@ -140,10 +157,12 @@ export default {
         objectKey = `${y}/${m}/${d}/${safeMailbox}/${hh}${mm}${ss}-${keyId}.eml`;
         if (r2 && rawBuffer) {
           await r2.put(objectKey, new Uint8Array(rawBuffer), { httpMetadata: { contentType: 'message/rfc822' } });
+          storedInR2 = true;
         }
       } catch (e) {
         console.error('R2 put failed:', e);
       }
+      if (!storedInR2) objectKey = '';
 
       // 生成预览和验证码
       const preview = (() => {
@@ -197,8 +216,9 @@ export default {
         subject || '(无主题)',
         verificationCode || null,
         preview || null,
-        textContent || null,
-        htmlContent || null,
+        // 完整正文已在 R2（详情接口优先从 R2 解析），D1 只在 R2 写入失败时兜底保存，避免同一封邮件存两份撑满 D1
+        storedInR2 ? null : (textContent || null),
+        storedInR2 ? null : (htmlContent || null),
         'mail-eml',
         objectKey || ''
       ).run();

@@ -53,3 +53,28 @@
 - 后端所有文件 `node --check` 通过；PBKDF2 新哈希、旧 SHA-256 哈希均验证通过。
 - 用本地模拟接口在浅色、深色、移动端截图检查；含 `<script>` 的测试邮件在新 iframe 中未执行。
 - 未在真实 Cloudflare 环境部署验证，建议先部署到测试 Worker 跑一遍登录、收信、发信、管理员分配邮箱。
+
+## 第二轮（2026-12-12）
+
+- 新增独立「创建邮箱」页（`/create`，导航第二项）：随机 / 自定义两种方式；随机名称长度可选区间 3–16 位（预设 3-5、6-8、8-12、固定 10），一次生成 1/3/5/10 个；短名称撞到被占用地址时自动重试；显示配额进度、本次创建列表（一键复制、全部复制、直接查看收件）和我的邮箱。控制台弹窗里的「新建邮箱」改为跳转入口。
+- 控制台新增「全部」视图（默认）：一次请求汇总名下所有邮箱的最新邮件，每封带彩色收件邮箱标签；新到的邮件标「新」并高亮，提示里带上收件地址；详情页顶部固定显示收件/发件邮箱地址，可复制、可一键「只看此邮箱」。
+- 后端新增只读接口 `GET /api/emails/recent?limit=`（范围与 /api/mailboxes 一致：user_mailboxes；邮箱登录只看自己 24 小时内的邮件）。原有接口未改。
+- `generateRandomId` 改用 crypto 随机数，长度限制 1–32。
+- wrangler.toml 加 `keep_vars = true`，部署不再清空控制台变量。
+
+## 第三轮（2026-12-12）
+
+- 邮件解析改用 postal-mime（上游 V5.2），解析失败回退原解析器；入库时直接传字节，修复 GBK 等字符集乱码。新增根目录 package.json（部署前需 npm install）。
+- 验证码提取移植上游 V5.3.3 #75：剔除邮箱地址/URL 中的数字、排除日期；新增 src/test/test_code_extraction.js。
+- 删除单封邮件、清空邮箱、删除邮箱时同步删除 R2 原始文件；删除邮箱同时清理 user_mailboxes（#76）。
+- D1 不再重复存正文：R2 写入成功时 content/html_content 存 NULL，仅 R2 失败时兜底。
+- 根令牌拆分：新增 ADMIN_TOKEN（未配置时兼容 JWT_TOKEN）；不再接受 ?admin_token= 网址参数。
+- 登录限速：Workers Rate Limiting 绑定 LOGIN_LIMITER（每 IP 每分钟 10 次）。
+- 定时清理：scheduled 处理器 + 每天 UTC 19:00 Cron；MAIL_RETENTION_DAYS 控制邮件保留天数；到期邮箱（expires_at）回收。
+- 邮箱有效期：/api/generate、/api/create 支持 expiresIn；创建页可选有效期，邮箱列表返回 expires_at。
+- 根令牌调用 /api/generate、/api/create 时邮箱挂到管理员账号下；新增 domain=域名 参数。
+- 新增 GET /api/emails/latest（since / wait 长轮询 / content=0），供自动化取验证码。
+- /api/session 返回 can_send，前端无发件权限时隐藏写邮件。
+- 修复：24 小时过滤用 ISO（含 T）和 D1 时间字符串比较导致的误判。
+- 前端：列表中点验证码直接复制；无邮箱的新用户首次进入引导到创建页。
+- 未做：多发信渠道（需改 sent_emails 表）、邮箱页/管理页美化。

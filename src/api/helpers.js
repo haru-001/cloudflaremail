@@ -152,3 +152,58 @@ export async function getSentEmailAccess(db, request, options = {}, identifier, 
 }
 
 export { sha256Hex };
+
+/**
+ * 批量删除 R2 对象（R2 单次最多 1000 个 key）。失败只记日志，不影响数据库删除结果。
+ * @param {object|null} r2 - R2 bucket 绑定
+ * @param {string[]} keys - 对象 key 列表
+ */
+export async function deleteR2Objects(r2, keys = []) {
+  const list = [...new Set((keys || []).filter(Boolean))];
+  if (!r2 || !list.length) return 0;
+  let removed = 0;
+  for (let i = 0; i < list.length; i += 1000) {
+    const chunk = list.slice(i, i + 1000);
+    try {
+      await r2.delete(chunk);
+      removed += chunk.length;
+    } catch (e) {
+      console.error('R2 删除失败:', e?.message || e);
+    }
+  }
+  return removed;
+}
+
+/**
+ * 删除符合条件的收件，并同步清理 R2 里的原始 EML（原实现只删 D1 记录，R2 文件永久残留）
+ * @param {object} db - D1
+ * @param {object|null} r2 - R2 bucket
+ * @param {string} where - WHERE 子句（不含 WHERE 关键字）
+ * @param {Array} binds - 绑定参数
+ * @returns {Promise<number>} 删除的邮件数
+ */
+export async function deleteMessagesWhere(db, r2, where, binds = []) {
+  let keys = [];
+  if (r2) {
+    try {
+      const { results } = await db.prepare(`SELECT r2_object_key FROM messages WHERE ${where}`).bind(...binds).all();
+      keys = (results || []).map((row) => row.r2_object_key).filter(Boolean);
+    } catch (_) { }
+  }
+  const result = await db.prepare(`DELETE FROM messages WHERE ${where}`).bind(...binds).run();
+  await deleteR2Objects(r2, keys);
+  return result?.meta?.changes || 0;
+}
+
+/**
+ * 根管理员令牌（__root__，无 userId）调用时，找到（必要时创建）管理员账号的 userId，
+ * 让通过 API 创建的邮箱也挂在管理员名下，能在界面里看到。
+ */
+export async function resolveAdminUserId(db, options = {}) {
+  const uname = String(options?.adminName || 'admin').toLowerCase();
+  const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').bind(uname).first();
+  if (row?.id) return Number(row.id);
+  await db.prepare("INSERT INTO users (username, role, can_send, mailbox_limit) VALUES (?, 'admin', 1, 9999)").bind(uname).run();
+  const again = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').bind(uname).first();
+  return Number(again?.id || 0);
+}

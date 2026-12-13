@@ -7,6 +7,7 @@ import {
   Menu,
   MoonStar,
   Shield,
+  Sparkles,
   SunMedium,
 } from "lucide-react"
 
@@ -32,6 +33,7 @@ type AppShellProps = {
 
 const navItems = [
   { label: "控制台", route: "/app" as const, icon: LayoutGrid },
+  { label: "创建邮箱", route: "/create" as const, icon: Sparkles },
   { label: "邮箱页", route: "/mailboxes" as const, icon: Mail },
   { label: "管理页", route: "/admin" as const, icon: Shield },
 ]
@@ -46,7 +48,11 @@ export function AppShell({
   const { logout, session } = useAppState()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const visibleNavItems = navItems.filter((item) =>
-    item.route === "/admin" ? session?.role === "admin" : true,
+    item.route === "/admin"
+      ? session?.role === "admin"
+      : item.route === "/create" || item.route === "/mailboxes"
+        ? session?.role !== "mailbox"
+        : true,
   )
   const dockItems = [
     ...visibleNavItems.map((item) => {

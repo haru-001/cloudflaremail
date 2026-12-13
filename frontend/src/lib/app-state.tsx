@@ -1,5 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 /* eslint-disable react-refresh/only-export-components */
+import { copyText } from "@/lib/utils"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { createContext, useContext, useEffect, useState } from "react"
 
@@ -43,6 +44,8 @@ type AppStateValue = {
   users: UserRecord[]
   mailboxes: MailboxRecord[]
   mailboxesLoading: boolean
+  /** 邮箱列表请求成功后的数量；还没拿到结果时为 null */
+  mailboxCount: number | null
   currentMailbox: string
   selectedDomain: string
   mailboxLength: number[]
@@ -277,7 +280,7 @@ export function AppStateProvider({
       return
     }
 
-    await navigator.clipboard.writeText(currentMailbox)
+    await copyText(currentMailbox)
   }
 
   const logout = async () => {
@@ -297,6 +300,7 @@ export function AppStateProvider({
     users: usersQuery.data ?? [],
     mailboxes,
     mailboxesLoading: mailboxesQuery.isLoading,
+    mailboxCount: mailboxesQuery.isSuccess ? mailboxesQuery.data?.length ?? 0 : null,
     currentMailbox,
     selectedDomain,
     mailboxLength,

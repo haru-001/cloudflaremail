@@ -15,7 +15,22 @@ database_id = "cc4a81a7-8aea-408d-b768-1a238afc6219" # 你的database_id
 # 环境变量
 
 [vars]
+# 建议在 Cloudflare 控制台 → Workers → 设置 → 变量和机密 里配置，不要写在这里（写在这里会覆盖控制台的同名变量）
+# 必填：MAIL_DOMAIN、ADMIN_PASSWORD（机密）、JWT_TOKEN（机密）
+# 可选：ADMIN_NAME、ADMIN_TOKEN（机密，API 根令牌）、RESEND_API_KEY（机密）、GUEST_PASSWORD、
+#       SESSION_EXPIRE_DAYS、MAIL_RETENTION_DAYS（邮件保留天数，0 或不填 = 不自动删除）、FORWARD_RULES
 # FORWARD_RULES="[{"prefix":"vip","email":"a@example.com"},{"prefix":"*","email":"2141083706@qq.com"}]"
+
+# 定时任务：每天 UTC 19:00（北京时间凌晨 3 点）清理过期邮件和过期邮箱
+[triggers]
+crons = ["0 19 * * *"]
+
+# 登录限速：同一 IP 每 60 秒最多 10 次登录请求（Workers Rate Limiting，无需额外创建资源）
+# namespace_id 是你自己定的一个整数，同一账号下不同 Worker 用不同的值即可
+[[ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }
 
 
 # 静态资源目录（Workers + Assets）

@@ -3,7 +3,7 @@
  * @module api/mailboxes
  */
 
-import { getJwtPayload, isStrictAdmin, errorResponse } from './helpers.js';
+import { getJwtPayload, isStrictAdmin, errorResponse, resolveAdminUserId } from './helpers.js';
 import { buildMockMailboxes, MOCK_DOMAINS } from './mock.js';
 import { extractEmail, generateRandomId } from '../utils/common.js';
 import { getCachedUserQuota, getCachedSystemStat } from '../utils/cache.js';
@@ -14,6 +14,50 @@ import {
   assignMailboxToUser
 } from '../db/index.js';
 import { handleMailboxAdminApi } from './mailboxAdmin.js';
+
+/** 有效期参数：秒数，60 秒 ~ 365 天；其他值视为永久 */
+function parseExpiresIn(value) {
+  const n = Math.floor(Number(value || 0));
+  if (!Number.isFinite(n) || n < 60) return 0;
+  return Math.min(n, 365 * 24 * 3600);
+}
+
+/** 选择域名：支持 domain=域名 或 domainIndex=序号 */
+function pickDomain(domains, domainIndex, domainName) {
+  const name = String(domainName || '').trim().toLowerCase();
+  if (name) {
+    const hit = domains.find((d) => String(d).toLowerCase() === name);
+    if (!hit) return null;
+    return hit;
+  }
+  const idx = Math.max(0, Math.min(domains.length - 1, Number(domainIndex || 0)));
+  return domains[idx] || domains[0];
+}
+
+/**
+ * 把新邮箱登记到当前身份名下，并按需写入有效期
+ * 根管理员令牌（API 调用）没有 userId，挂到管理员账号下，界面里也能看到
+ */
+async function claimMailbox(db, request, options, email, expiresIn) {
+  const payload = getJwtPayload(request, options);
+  let userId = Number(payload?.userId || 0);
+  let exclusive = payload?.role !== 'admin';
+  if (!userId && isStrictAdmin(request, options)) {
+    userId = await resolveAdminUserId(db, options);
+    exclusive = false;
+  }
+  if (userId) {
+    await assignMailboxToUser(db, { userId, address: email, exclusive });
+  } else {
+    await getOrCreateMailboxId(db, email);
+  }
+  if (expiresIn) {
+    const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+    await db.prepare('UPDATE mailboxes SET expires_at = ? WHERE address = ?').bind(expiresAt, email).run();
+    return expiresAt;
+  }
+  return null;
+}
 
 /**
  * 处理邮箱管理相关 API
@@ -36,28 +80,25 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
   }
 
   // 随机生成邮箱
+  // 参数：length（1-32，默认 8）、domain 或 domainIndex、expiresIn（秒，可选，到期后由定时任务回收）
   if (path === '/api/generate') {
     const lengthParam = Number(url.searchParams.get('length') || 0);
     const randomId = generateRandomId(lengthParam || undefined);
     const domains = isMock ? MOCK_DOMAINS : (Array.isArray(mailDomains) ? mailDomains : [(mailDomains || 'temp.example.com')]);
-    const domainIdx = Math.max(0, Math.min(domains.length - 1, Number(url.searchParams.get('domainIndex') || 0)));
-    const chosenDomain = domains[domainIdx] || domains[0];
+    const chosenDomain = pickDomain(domains, url.searchParams.get('domainIndex'), url.searchParams.get('domain'));
+    if (!chosenDomain) return errorResponse('域名不在 MAIL_DOMAIN 列表中', 400);
     const email = `${randomId}@${chosenDomain}`;
-    
+    const expiresIn = parseExpiresIn(url.searchParams.get('expiresIn'));
+
     if (!isMock) {
       try {
-        const payload = getJwtPayload(request, options);
-        if (payload?.userId) {
-          await assignMailboxToUser(db, { userId: payload.userId, address: email, exclusive: payload.role !== 'admin' });
-          return Response.json({ email, expires: Date.now() + 3600000 });
-        }
-        await getOrCreateMailboxId(db, email);
-        return Response.json({ email, expires: Date.now() + 3600000 });
+        const expiresAt = await claimMailbox(db, request, options, email, expiresIn);
+        return Response.json({ email, expires: expiresAt ? Date.parse(expiresAt) : null, expires_at: expiresAt });
       } catch (e) {
         return errorResponse(String(e?.message || '创建失败'), 400);
       }
     }
-    return Response.json({ email, expires: Date.now() + 3600000 });
+    return Response.json({ email, expires: null, expires_at: null });
   }
 
   // 自定义创建邮箱
@@ -82,19 +123,13 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
       const valid = /^[a-z0-9._-]{1,64}$/i.test(local);
       if (!valid) return errorResponse('非法用户名', 400);
       const domains = Array.isArray(mailDomains) ? mailDomains : [(mailDomains || 'temp.example.com')];
-      const domainIdx = Math.max(0, Math.min(domains.length - 1, Number(body.domainIndex || 0)));
-      const chosenDomain = domains[domainIdx] || domains[0];
+      const chosenDomain = pickDomain(domains, body.domainIndex, body.domain);
+      if (!chosenDomain) return errorResponse('域名不在 MAIL_DOMAIN 列表中', 400);
       const email = `${local}@${chosenDomain}`;
-      
+
       try {
-        const payload = getJwtPayload(request, options);
-        const userId = payload?.userId;
-        if (userId) {
-          await assignMailboxToUser(db, { userId, address: email, exclusive: payload?.role !== 'admin' });
-        } else {
-          await getOrCreateMailboxId(db, email);
-        }
-        return Response.json({ email, expires: Date.now() + 3600000 });
+        const expiresAt = await claimMailbox(db, request, options, email, parseExpiresIn(body.expiresIn));
+        return Response.json({ email, expires: expiresAt ? Date.parse(expiresAt) : null, expires_at: expiresAt });
       } catch (e) {
         return errorResponse(String(e?.message || '创建失败'), 400);
       }
@@ -339,7 +374,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
           SELECT m.id, m.address, m.created_at, COALESCE(um.is_pinned, 0) AS is_pinned,
                  CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
                  COALESCE(m.can_login, 0) AS can_login,
-                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite
+                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite, m.expires_at
           FROM mailboxes m
           LEFT JOIN user_mailboxes um ON m.id = um.mailbox_id AND um.user_id = ?
           ${whereClause}
@@ -361,7 +396,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
           SELECT m.id, m.address, m.created_at, 0 AS is_pinned,
                  CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
                  COALESCE(m.can_login, 0) AS can_login,
-                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite
+                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite, m.expires_at
           FROM mailboxes m
           ${whereClause}
           ORDER BY m.created_at DESC
@@ -383,7 +418,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
           SELECT m.id, m.address, m.created_at, um.is_pinned,
                  CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
                  COALESCE(m.can_login, 0) AS can_login,
-                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite
+                 m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite, m.expires_at
           FROM user_mailboxes um
           JOIN mailboxes m ON m.id = um.mailbox_id
           ${whereClause}

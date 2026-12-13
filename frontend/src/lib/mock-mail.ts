@@ -7,6 +7,8 @@ export type MailboxRecord = {
   canLogin: boolean
   forwardTo: string | null
   category: "personal" | "team" | "campaign"
+  /** 到期时间（ISO），null 表示永久 */
+  expiresAt?: string | null
 }
 
 export type MailMessage = {
@@ -22,6 +24,8 @@ export type MailMessage = {
   status?: "delivered" | "queued"
   downloadUrl?: string
   isRead?: boolean
+  /** 收件邮箱地址（聚合视图中每封邮件都带上） */
+  mailbox?: string
 }
 
 export type UserRecord = {

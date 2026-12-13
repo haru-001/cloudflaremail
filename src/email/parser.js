@@ -3,12 +3,35 @@
  * @module email/parser
  */
 
+import PostalMime from 'postal-mime';
+
 /**
- * 解析邮件正文，提取文本和HTML内容
- * @param {string} raw - 原始邮件内容
- * @returns {object} 包含text和html属性的对象
+ * 解析邮件正文，提取文本和 HTML 内容（移植自上游 V5.2：使用 postal-mime）
+ * postal-mime 能正确处理各种字符集（GBK/Big5/ISO-2022-JP 等）、嵌套 multipart、RFC 2047 编码，
+ * 解决原手写解析器的中文乱码和多段邮件正文丢失问题。解析失败时回退到原解析器。
+ * @param {string|ArrayBuffer|Uint8Array} raw - 原始邮件内容（EML）；优先传 ArrayBuffer，字符集识别更准确
+ * @returns {Promise<{text:string, html:string}>}
  */
-export function parseEmailBody(raw) {
+export async function parseEmailBody(raw) {
+  if (!raw) return { text: '', html: '' };
+  try {
+    const email = await PostalMime.parse(raw);
+    const text = email.text || '';
+    const html = email.html || '';
+    if (text || html) return { text, html };
+  } catch (e) {
+    console.warn('postal-mime 解析失败，回退到内置解析器:', e?.message || e);
+  }
+  const rawText = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+  return parseEmailBodyLegacy(rawText);
+}
+
+/**
+ * 原内置解析器（同步），作为 postal-mime 的兜底
+ * @param {string} raw - 原始邮件内容
+ * @returns {{text:string, html:string}}
+ */
+export function parseEmailBodyLegacy(raw) {
   if (!raw) return { text: '', html: '' };
   const { headers: topHeaders, body: topBody } = splitHeadersAndBody(raw);
   return parseEntity(topHeaders, topBody);
@@ -210,21 +233,6 @@ function textToHtml(text) {
   return `<div style="white-space:pre-wrap">${escapeHtml(text)}</div>`;
 }
 
-function stripHtml(html) {
-  const s = String(html || '');
-  return s
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&#(\d+);/g, (_, n) => {
-      try { return String.fromCharCode(parseInt(n, 10)); } catch (_) { return ' '; }
-    })
-    .replace(/&[a-z]+;/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 /**
  * 从邮件主题、文本和HTML中智能提取验证码（4-8位数字）
  * @param {object} params - 提取参数对象
@@ -234,13 +242,15 @@ function stripHtml(html) {
  * @returns {string} 提取的验证码，如果未找到返回空字符串
  */
 export function extractVerificationCode({ subject = '', text = '', html = '' } = {}) {
-  const subjectText = String(subject || '');
-  const textBody = String(text || '');
-  const htmlBody = stripHtml(html);
+  // 先剔除邮箱地址与 URL：转发邮件正文/头部里的 xxx888888@example.com、链接里的数字串
+  // 只要落在关键词 80 字符内就会被当成验证码写库，而前端优先展示库里这个值，事后无法纠正
+  const subjectText = stripNoise(String(subject || ''));
+  const textBody = stripNoise(String(text || '')).replace(/\s+/g, ' ').trim();
+  const htmlBody = stripNoise(stripHtml(html)).replace(/\s+/g, ' ').trim();
 
   const sources = {
     subject: subjectText,
-    body: `${textBody} ${htmlBody}`.trim()
+    body: (textBody || htmlBody || '').trim()
   };
 
   const minLen = 4;
@@ -264,37 +274,79 @@ export function extractVerificationCode({ subject = '', text = '', html = '' } =
     const m = sources.subject.match(r);
     if (m && m[1]) {
       const n = normalizeDigits(m[1]);
-      if (n) return n;
+      if (n && !looksLikeDate(n)) return n;
     }
   }
 
   const bodyOrdereds = [
-    new RegExp(`${kw}[^\n\r\d]{0,30}(?<!\\d)${codeChunk}(?!\\d)`, 'i'),
-    new RegExp(`(?<!\\d)${codeChunk}(?!\\d)[^\n\r\d]{0,30}${kw}`, 'i'),
+    new RegExp(`${kw}[\\s\\S]{0,30}?(?<!\\d)${codeChunk}(?!\\d)`, 'i'),
+    new RegExp(`(?<!\\d)${codeChunk}(?!\\d)[\\s\\S]{0,30}?${kw}`, 'i'),
   ];
   for (const r of bodyOrdereds) {
     const m = sources.body.match(r);
     if (m && m[1]) {
       const n = normalizeDigits(m[1]);
-      if (n) return n;
+      if (n && !looksLikeDate(n)) return n;
     }
   }
 
   const looseBodyOrdereds = [
-    new RegExp(`${kw}[^\n\r\d]{0,80}(?<!\\d)${codeChunk}(?!\\d)`, 'i'),
-    new RegExp(`(?<!\\d)${codeChunk}(?!\\d)[^\n\r\d]{0,80}${kw}`, 'i'),
+    new RegExp(`${kw}[\\s\\S]{0,80}?(?<!\\d)${codeChunk}(?!\\d)`, 'i'),
+    new RegExp(`(?<!\\d)${codeChunk}(?!\\d)[\\s\\S]{0,80}?${kw}`, 'i'),
   ];
   for (const r of looseBodyOrdereds) {
     const m = sources.body.match(r);
     if (m && m[1]) {
       const n = normalizeDigits(m[1]);
-      if (n && !isLikelyNonVerificationCode(n, sources.body)) {
+      if (n && !looksLikeDate(n) && !isLikelyNonVerificationCode(n, sources.body)) {
         return n;
       }
     }
   }
 
   return '';
+}
+
+/**
+ * 剔除邮箱地址与 URL，避免其中的数字串被关键词规则误判成验证码
+ * 先处理 URL（自身可能含 @），再处理邮箱
+ * @param {string} s - 原始文本
+ * @returns {string}
+ */
+function stripNoise(s) {
+  return String(s || '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bwww\.\S+/gi, ' ')
+    .replace(/[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' ');
+}
+
+function stripHtml(html) {
+  const s = String(html || '');
+  return s
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_, n) => {
+      try { return String.fromCharCode(parseInt(n, 10)); } catch (_) { return ' '; }
+    })
+    .replace(/&[a-z]+;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 判断是否为日期型数字串（如转发邮件头部的 Date: 2026-10-29 → 20261029）
+ * 这类值常与 login/security/code 等关键词同处一个窗口内，不能当验证码
+ * @param {string} digits - 纯数字串
+ * @returns {boolean}
+ */
+function looksLikeDate(digits) {
+  if (String(digits || '').length !== 8) return false;
+  const y = parseInt(digits.slice(0, 4), 10);
+  const mo = parseInt(digits.slice(4, 6), 10);
+  const d = parseInt(digits.slice(6, 8), 10);
+  return y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31;
 }
 
 function isLikelyNonVerificationCode(digits, context = '') {

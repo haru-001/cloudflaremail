@@ -4,7 +4,7 @@
  */
 
 import { hashPassword } from '../utils/common.js';
-import { getJwtPayload, isStrictAdmin, sha256Hex, errorResponse } from './helpers.js';
+import { getJwtPayload, isStrictAdmin, sha256Hex, errorResponse, deleteMessagesWhere } from './helpers.js';
 import { invalidateMailboxCache, invalidateSystemStatCache } from '../utils/cache.js';
 import { getMailboxIdByAddress } from '../db/index.js';
 import {
@@ -47,7 +47,9 @@ export async function handleMailboxAdminApi(request, db, url, path, options) {
       }
 
       try { await db.exec('BEGIN'); } catch (_) { }
-      await db.prepare('DELETE FROM messages WHERE mailbox_id = ?').bind(mailboxId).run();
+      // 同时清理邮件、R2 原始文件和用户关联（移植上游 #76：删除邮箱后不再残留数据）
+      await deleteMessagesWhere(db, options.r2, 'mailbox_id = ?', [mailboxId]);
+      await db.prepare('DELETE FROM user_mailboxes WHERE mailbox_id = ?').bind(mailboxId).run();
       const deleteResult = await db.prepare('DELETE FROM mailboxes WHERE id = ?').bind(mailboxId).run();
       try { await db.exec('COMMIT'); } catch (_) { }
 

@@ -1,10 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  ArrowRight,
+  AtSign,
+  Check,
   Download,
   Eraser,
   Copy,
   Inbox,
   KeyRound,
+  Layers,
   Loader2,
   Mail,
   MailOpen,
@@ -51,7 +55,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Slider } from "@/components/ui/slider"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -61,6 +64,7 @@ import {
   deleteSentEmail,
   fetchInbox,
   fetchInboxDetail,
+  fetchRecentInbox,
   fetchSent,
   fetchSentDetail,
   getErrorMessage,
@@ -76,6 +80,8 @@ import {
   splitIdentity,
 } from "@/lib/mail-format"
 import { useAppState } from "@/lib/app-state"
+import { copyText } from "@/lib/utils"
+import { consumeDashboardTab, navigate, type MailTab } from "@/lib/navigation"
 import { type MailMessage } from "@/lib/mock-mail"
 
 function panelClassName() {
@@ -114,6 +120,23 @@ function MailIdentityAvatar({
     >
       {identityInitials(identity)}
     </div>
+  )
+}
+
+/** 收件邮箱标签：按邮箱地址配色，聚合视图里一眼区分邮件进了哪个邮箱 */
+function MailboxChip({ address }: { address: string }) {
+  const [local, domain] = address.split("@")
+  const hue = identityHue(address || "-")
+  return (
+    <span
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md bg-[oklch(0.68_0.14_var(--chip-hue)/0.12)] px-1.5 py-0.5 text-[11px] leading-4 text-[oklch(0.5_0.14_var(--chip-hue))] dark:bg-[oklch(0.68_0.14_var(--chip-hue)/0.18)] dark:text-[oklch(0.82_0.11_var(--chip-hue))]"
+      style={{ "--chip-hue": hue } as React.CSSProperties}
+      title={address}
+    >
+      <AtSign className="h-3 w-3 shrink-0 opacity-70" />
+      <span className="truncate font-medium">{local}</span>
+      {domain ? <span className="hidden shrink truncate opacity-60 sm:inline">@{domain}</span> : null}
+    </span>
   )
 }
 
@@ -191,27 +214,23 @@ export function DashboardPage() {
     session,
     quota,
     quotaLoading,
-    domains,
-    domainsLoading,
     mailboxes,
     mailboxesLoading,
+    mailboxCount,
     currentMailbox,
-    selectedDomain,
-    mailboxLength,
     forwardAddress,
     search,
     setSearch,
-    setSelectedDomain,
-    setMailboxLength,
     setComposeForwardAddress,
     selectMailbox,
-    generateMailbox,
-    createMailbox,
     toggleFavorite,
     saveForward,
     copyMailbox,
   } = useAppState()
-  const [activeTab, setActiveTab] = useState<"inbox" | "sent">("inbox")
+  const [activeTab, setActiveTab] = useState<MailTab>(() => consumeDashboardTab() ?? "all")
+  // 「全部收件」和「当前邮箱」都是收件视图，只有发件箱走发件逻辑
+  const isInbox = activeTab !== "sent"
+  const mailKind: "inbox" | "sent" = isInbox ? "inbox" : "sent"
   const [selectedEmailId, setSelectedEmailId] = useState<number | null>(null)
   const [composeOpen, setComposeOpen] = useState(false)
   const [mailboxDialogOpen, setMailboxDialogOpen] = useState(false)
@@ -223,9 +242,8 @@ export function DashboardPage() {
   const [composeTo, setComposeTo] = useState("")
   const [composeSubject, setComposeSubject] = useState("")
   const [composeBody, setComposeBody] = useState("")
-  const [customLocalPart, setCustomLocalPart] = useState("")
   const [mailboxAction, setMailboxAction] = useState<
-    null | "generate" | "create" | "copy" | "favorite" | "forward"
+    null | "copy" | "favorite" | "forward"
   >(null)
   const [collapsedPreview, setCollapsedPreview] = useState<CollapsedPreviewState | null>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -245,24 +263,36 @@ export function DashboardPage() {
     // 自动收信：页面可见时每 10 秒刷新收件箱（切到后台自动暂停，不额外消耗请求）
     refetchInterval: activeTab === "inbox" ? 10_000 : false,
   })
+  // 全部收件：一次请求拿到名下所有邮箱的最新邮件，每封带收件邮箱地址
+  const recentQuery = useQuery<MailMessage[]>({
+    queryKey: ["recent-inbox"],
+    queryFn: () => fetchRecentInbox(mailboxes.map((mailbox) => mailbox.address)),
+    enabled: !mailboxesLoading,
+    refetchInterval: activeTab === "all" ? 10_000 : false,
+  })
   const sentQuery = useQuery<MailMessage[]>({
     queryKey: ["sent", currentMailbox],
     queryFn: () => fetchSent(currentMailbox),
     enabled: currentMailbox.length > 0,
   })
   const visibleMessages = useMemo(() => {
-    const source = activeTab === "inbox" ? inboxQuery.data ?? [] : sentQuery.data ?? []
+    const source =
+      activeTab === "all"
+        ? recentQuery.data ?? []
+        : activeTab === "inbox"
+          ? inboxQuery.data ?? []
+          : sentQuery.data ?? []
     const keyword = search.trim().toLowerCase()
     if (!keyword) {
       return source
     }
 
     return source.filter((message) =>
-      [message.subject, message.sender, message.preview, message.recipients]
+      [message.subject, message.sender, message.preview, message.recipients, message.mailbox]
         .filter(Boolean)
         .some((value) => value?.toLowerCase().includes(keyword)),
     )
-  }, [activeTab, inboxQuery.data, search, sentQuery.data])
+  }, [activeTab, inboxQuery.data, recentQuery.data, search, sentQuery.data])
 
   const selectedEmail =
     visibleMessages.find((message) => message.id === selectedEmailId) ??
@@ -270,10 +300,12 @@ export function DashboardPage() {
     null
   // 未手动选择时默认选中第一封，并且同样拉取它的详情（原实现只显示列表摘要）
   const effectiveEmailId = selectedEmail?.id ?? null
+  // 邮件所属邮箱：聚合视图里每封邮件自带，单邮箱视图就是当前邮箱
+  const detailMailbox = (isInbox ? selectedEmail?.mailbox : "") || currentMailbox
   const selectedInboxDetailQuery = useQuery({
-    queryKey: ["email-detail", effectiveEmailId, currentMailbox],
-    queryFn: () => fetchInboxDetail(effectiveEmailId as number, currentMailbox),
-    enabled: activeTab === "inbox" && effectiveEmailId !== null && currentMailbox.length > 0,
+    queryKey: ["email-detail", effectiveEmailId],
+    queryFn: () => fetchInboxDetail(effectiveEmailId as number, detailMailbox),
+    enabled: isInbox && effectiveEmailId !== null && detailMailbox.length > 0,
   })
   const selectedSentDetailQuery = useQuery({
     queryKey: ["sent-detail", effectiveEmailId, currentMailbox],
@@ -283,21 +315,32 @@ export function DashboardPage() {
 
   const detailLoading =
     activeTab === "inbox" ? selectedInboxDetailQuery.isLoading : selectedSentDetailQuery.isLoading
-  const listQuery = activeTab === "inbox" ? inboxQuery : sentQuery
-  const unreadCount = useMemo(
+  const listQuery = activeTab === "all" ? recentQuery : activeTab === "inbox" ? inboxQuery : sentQuery
+  const inboxUnreadCount = useMemo(
     () => (inboxQuery.data ?? []).filter((message) => !message.isRead).length,
     [inboxQuery.data],
   )
+  const recentUnreadCount = useMemo(
+    () => (recentQuery.data ?? []).filter((message) => !message.isRead).length,
+    [recentQuery.data],
+  )
+  const unreadCount = activeTab === "inbox" ? inboxUnreadCount : recentUnreadCount
 
-  // 新邮件到达时给出提示（仅在已加载过一次之后）
+  // 新邮件到达时给出提示，并把新到的邮件标成「新」（仅在已加载过一次之后）
+  const liveInbox = activeTab === "all" ? recentQuery.data : activeTab === "inbox" ? inboxQuery.data : undefined
   const [knownTopId, setKnownTopId] = useState<number | null>(null)
-  const latestInboxId = inboxQuery.data?.[0]?.id ?? null
+  const [freshIds, setFreshIds] = useState<number[]>([])
+  const latestInboxId = liveInbox?.[0]?.id ?? null
   useEffect(() => {
-    if (latestInboxId === null) return
+    if (latestInboxId === null || !liveInbox) return
     if (knownTopId !== null && latestInboxId > knownTopId) {
-      const latest = inboxQuery.data?.[0]
-      toast.message("收到新邮件", {
-        description: latest ? `${splitIdentity(latest.sender).name} · ${latest.subject}` : undefined,
+      const arrived = liveInbox.filter((message) => message.id > knownTopId)
+      setFreshIds((current) => [...new Set([...current, ...arrived.map((message) => message.id)])])
+      const latest = arrived[0]
+      toast.message(arrived.length > 1 ? `收到 ${arrived.length} 封新邮件` : "收到新邮件", {
+        description: latest
+          ? `${splitIdentity(latest.sender).name} · ${latest.subject}${latest.mailbox ? ` → ${latest.mailbox}` : ""}`
+          : undefined,
       })
     }
     setKnownTopId(latestInboxId)
@@ -308,18 +351,35 @@ export function DashboardPage() {
   const openedInboxId = selectedInboxDetailQuery.data?.id ?? null
   useEffect(() => {
     if (openedInboxId === null) return
-    queryClient.setQueryData<MailMessage[]>(["inbox", currentMailbox], (current) =>
+    const markRead = (current: MailMessage[] | undefined) =>
       current?.map((message) =>
         message.id === openedInboxId && !message.isRead ? { ...message, isRead: true } : message,
-      ),
-    )
-  }, [openedInboxId, currentMailbox, queryClient])
+      )
+    queryClient.setQueryData<MailMessage[]>(["inbox", detailMailbox], markRead)
+    queryClient.setQueryData<MailMessage[]>(["recent-inbox"], markRead)
+    setFreshIds((current) => current.filter((id) => id !== openedInboxId))
+  }, [openedInboxId, detailMailbox, queryClient])
 
-  // 切换邮箱时清空选中项与查看方式
+  // 新用户还没有任何邮箱时，首次进入控制台直接引导到创建邮箱页（每个会话只引导一次）
   useEffect(() => {
+    if (mailboxCount !== 0) return
+    if (session?.role === "mailbox" || session?.role === "guest") return
+    try {
+      if (sessionStorage.getItem("cfm:onboarded")) return
+      sessionStorage.setItem("cfm:onboarded", "1")
+    } catch {
+      return
+    }
+    navigate("/create")
+  }, [mailboxCount, session?.role])
+
+  // 切换邮箱时清空选中项与查看方式（全部收件视图不受当前邮箱影响）
+  useEffect(() => {
+    if (activeTab === "all") return
     setSelectedEmailId(null)
     setDetailView(null)
     setKnownTopId(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMailbox])
 
   const selectedEmailDetail =
@@ -337,10 +397,18 @@ export function DashboardPage() {
     mailboxes.find((mailbox) => mailbox.address === currentMailbox) ?? null
   const isMailboxActionBusy = mailboxAction !== null
 
-  const changeTab = (tab: "inbox" | "sent") => {
+  const changeTab = (tab: MailTab) => {
     setActiveTab(tab)
     setSelectedEmailId(null)
     setDetailView(null)
+    setKnownTopId(null)
+  }
+
+  // 从聚合视图跳到某个邮箱的单独收件箱
+  const focusMailbox = (address: string) => {
+    if (!address) return
+    selectMailbox(address)
+    changeTab("inbox")
   }
 
   const selectEmail = (id: number) => {
@@ -389,6 +457,21 @@ export function DashboardPage() {
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
+              variant={activeTab === "all" ? "default" : "outline"}
+              size="icon"
+              className="rounded-xl"
+              onClick={() => changeTab("all")}
+            >
+              <Layers className="h-4 w-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={10}>
+            全部收件
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
               variant={activeTab === "inbox" ? "default" : "outline"}
               size="icon"
               className="rounded-xl"
@@ -398,7 +481,7 @@ export function DashboardPage() {
             </Button>
           </TooltipTrigger>
           <TooltipContent side="right" sideOffset={10}>
-            收件箱
+            当前邮箱
           </TooltipContent>
         </Tooltip>
         <Tooltip>
@@ -451,7 +534,7 @@ export function DashboardPage() {
         <div className="grid gap-2">
           {visibleMessages.map((message) => {
             const active = selectedEmail?.id === message.id
-            const identity = getMailIdentity(message, activeTab)
+            const identity = getMailIdentity(message, mailKind)
             return (
               <div key={message.id} className="flex justify-center">
                 <button
@@ -603,8 +686,15 @@ export function DashboardPage() {
           }
 
           setSelectedEmailId(null)
-          await queryClient.invalidateQueries({ queryKey: [activeTab, currentMailbox] })
-          toast.success(activeTab === "inbox" ? "邮件已删除" : "发送记录已删除")
+          if (isInbox) {
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ["recent-inbox"] }),
+              queryClient.invalidateQueries({ queryKey: ["inbox", detailMailbox] }),
+            ])
+          } else {
+            await queryClient.invalidateQueries({ queryKey: ["sent", currentMailbox] })
+          }
+          toast.success(isInbox ? "邮件已删除" : "发送记录已删除")
         } catch {
           toast.error("删除失败，请重试")
         }
@@ -627,7 +717,10 @@ export function DashboardPage() {
         try {
           await clearInboxEmails(currentMailbox)
           setSelectedEmailId(null)
-          await queryClient.invalidateQueries({ queryKey: ["inbox", currentMailbox] })
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["inbox", currentMailbox] }),
+            queryClient.invalidateQueries({ queryKey: ["recent-inbox"] }),
+          ])
           toast.success("收件箱已清空")
         } catch {
           toast.error("清空失败，请重试")
@@ -637,7 +730,7 @@ export function DashboardPage() {
   }
 
   const handleDownloadCurrent = () => {
-    if (activeTab !== "inbox" || !selectedEmailDetail?.id) {
+    if (!isInbox || !selectedEmailDetail?.id) {
       toast.error("当前邮件不支持下载")
       return
     }
@@ -657,57 +750,52 @@ export function DashboardPage() {
     }
 
     try {
-      await navigator.clipboard.writeText(selectedEmailDetail.verificationCode)
+      await copyText(selectedEmailDetail.verificationCode)
       toast.success(`验证码 ${selectedEmailDetail.verificationCode} 已复制`)
     } catch {
       toast.error("复制失败，请重试")
     }
   }
 
-  const handleCreateCustomMailbox = async () => {
-    if (!customLocalPart.trim()) {
-      toast.error("请输入自定义邮箱名前缀")
-      return
-    }
-
+  const [copiedCode, setCopiedCode] = useState<string | null>(null)
+  const copyCode = async (code: string) => {
+    if (!code) return
     try {
-      setMailboxAction("create")
-      await createMailbox(customLocalPart)
-      setCustomLocalPart("")
-      toast.success("自定义邮箱已创建")
-    } catch (error) {
-      toast.error(getErrorMessage(error, "创建失败，请检查格式或权限"))
-    } finally {
-      setMailboxAction(null)
+      await copyText(code)
+      setCopiedCode(code)
+      window.setTimeout(() => setCopiedCode((current) => (current === code ? null : current)), 1500)
+      toast.success(`验证码 ${code} 已复制`)
+    } catch {
+      toast.error("复制失败，请重试")
     }
   }
 
-  const handleGenerateMailbox = async () => {
+  const handleCopyAddress = async (address: string) => {
+    if (!address) return
     try {
-      setMailboxAction("generate")
-      await generateMailbox()
-      toast.success("已生成新邮箱")
-    } catch (error) {
-      toast.error(getErrorMessage(error, "生成失败，请重试"))
-    } finally {
-      setMailboxAction(null)
+      await copyText(address)
+      toast.success("邮箱地址已复制")
+    } catch {
+      toast.error("复制失败，请重试")
     }
   }
 
   const handleRefreshCurrentMailbox = async () => {
-    if (!currentMailbox) {
+    if (activeTab !== "all" && !currentMailbox) {
       toast.error("请先选择邮箱")
       return
     }
 
     try {
-      await queryClient.invalidateQueries({ queryKey: [activeTab, currentMailbox] })
+      await queryClient.invalidateQueries({
+        queryKey: activeTab === "all" ? ["recent-inbox"] : [activeTab, currentMailbox],
+      })
       if (effectiveEmailId !== null) {
         await queryClient.invalidateQueries({
-          queryKey: [activeTab === "inbox" ? "email-detail" : "sent-detail", effectiveEmailId, currentMailbox],
+          queryKey: [isInbox ? "email-detail" : "sent-detail", effectiveEmailId],
         })
       }
-      toast.success(activeTab === "inbox" ? "收件箱已刷新" : "发件箱已刷新")
+      toast.success(activeTab === "all" ? "全部收件已刷新" : activeTab === "inbox" ? "收件箱已刷新" : "发件箱已刷新")
     } catch {
       toast.error("刷新失败，请重试")
     }
@@ -771,7 +859,7 @@ export function DashboardPage() {
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="bottom" sideOffset={8}>
-                  刷新当前{activeTab === "inbox" ? "收件箱" : "发件箱"}
+                  刷新{activeTab === "all" ? "全部收件" : activeTab === "inbox" ? "当前收件箱" : "发件箱"}
                 </TooltipContent>
               </Tooltip>
               <Tooltip>
@@ -795,34 +883,42 @@ export function DashboardPage() {
         <Tabs
           className="mt-3"
           value={activeTab}
-          onValueChange={(value) => changeTab(value as "inbox" | "sent")}
+          onValueChange={(value) => changeTab(value as MailTab)}
         >
-          <TabsList className="grid w-full grid-cols-2 rounded-xl bg-secondary">
-            <TabsTrigger value="inbox" className="gap-1.5 rounded-lg">
-              收件箱
-              {unreadCount > 0 ? (
+          <TabsList className="grid w-full grid-cols-3 rounded-xl bg-secondary">
+            <TabsTrigger value="all" className="gap-1.5 rounded-lg">
+              全部
+              {recentUnreadCount > 0 ? (
                 <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground">
-                  {unreadCount > 99 ? "99+" : unreadCount}
+                  {recentUnreadCount > 99 ? "99+" : recentUnreadCount}
+                </span>
+              ) : null}
+            </TabsTrigger>
+            <TabsTrigger value="inbox" className="gap-1.5 rounded-lg">
+              收件
+              {inboxUnreadCount > 0 ? (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/80 px-1 text-[10px] font-semibold leading-none text-primary-foreground">
+                  {inboxUnreadCount > 99 ? "99+" : inboxUnreadCount}
                 </span>
               ) : null}
             </TabsTrigger>
             <TabsTrigger value="sent" className="rounded-lg">
-              发件箱
+              发件
             </TabsTrigger>
           </TabsList>
         </Tabs>
       </div>
 
       <div className="min-h-0 w-full min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
-        {!currentMailbox ? (
+        {(activeTab === "all" ? !mailboxesLoading && mailboxes.length === 0 : !currentMailbox) ? (
           <EmptyState
             icon={<Mail className="h-6 w-6" />}
-            title="还没有选择邮箱"
-            description="选择一个已有邮箱，或随机生成一个新地址开始收信。"
+            title={activeTab === "all" ? "还没有邮箱" : "还没有选择邮箱"}
+            description="先创建一个邮箱地址，新邮件会自动出现在这里。"
             action={
-              <Button size="sm" className="rounded-xl" onClick={() => setMailboxDialogOpen(true)}>
+              <Button size="sm" className="rounded-xl" onClick={() => navigate("/create")}>
                 <Sparkles className="h-4 w-4" />
-                生成邮箱
+                创建邮箱
               </Button>
             }
           />
@@ -841,13 +937,15 @@ export function DashboardPage() {
           />
         ) : visibleMessages.length === 0 ? (
           <EmptyState
-            icon={search.trim() ? <Search className="h-6 w-6" /> : activeTab === "inbox" ? <Inbox className="h-6 w-6" /> : <Send className="h-6 w-6" />}
-            title={search.trim() ? "没有匹配的邮件" : activeTab === "inbox" ? "收件箱是空的" : "还没有发出过邮件"}
+            icon={search.trim() ? <Search className="h-6 w-6" /> : isInbox ? <Inbox className="h-6 w-6" /> : <Send className="h-6 w-6" />}
+            title={search.trim() ? "没有匹配的邮件" : activeTab === "all" ? "还没有收到邮件" : activeTab === "inbox" ? "收件箱是空的" : "还没有发出过邮件"}
             description={
               search.trim()
                 ? `没有找到包含「${search.trim()}」的邮件`
-                : activeTab === "inbox"
-                  ? "新邮件会自动出现在这里，每 10 秒刷新一次。"
+                : isInbox
+                  ? activeTab === "all"
+                    ? "名下所有邮箱的新邮件都会汇总在这里，每 10 秒刷新一次。"
+                    : "新邮件会自动出现在这里，每 10 秒刷新一次。"
                   : undefined
             }
             action={
@@ -863,9 +961,11 @@ export function DashboardPage() {
         <div className="flex w-full min-w-0 max-w-full flex-col gap-0.5 p-2">
           {visibleMessages.map((message) => {
             const active = selectedEmail?.id === message.id
-            const identity = getMailIdentity(message, activeTab)
+            const identity = getMailIdentity(message, mailKind)
             const { name, address } = splitIdentity(identity)
-            const unread = activeTab === "inbox" && !message.isRead && !active
+            const unread = isInbox && !message.isRead && !active
+            const fresh = isInbox && freshIds.includes(message.id) && !active
+            const showMailbox = activeTab === "all" && Boolean(message.mailbox)
             return (
               <button
                 key={message.id}
@@ -877,7 +977,9 @@ export function DashboardPage() {
                 className={`group relative flex w-full min-w-0 items-start gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left transition-colors ${
                   active
                     ? "bg-primary/10 ring-1 ring-primary/20"
-                    : "hover:bg-foreground/[0.04]"
+                    : fresh
+                      ? "bg-primary/[0.05] ring-1 ring-primary/15 hover:bg-primary/[0.08]"
+                      : "hover:bg-foreground/[0.04]"
                 }`}
               >
                 {active ? (
@@ -894,6 +996,11 @@ export function DashboardPage() {
                     >
                       {name}
                     </span>
+                    {fresh ? (
+                      <span className="shrink-0 rounded-full bg-primary px-1.5 py-px text-[10px] font-semibold leading-4 text-primary-foreground">
+                        新
+                      </span>
+                    ) : null}
                     <span className={`shrink-0 text-[11px] tabular-nums ${unread ? "font-medium text-primary" : "text-muted-foreground"}`}>
                       {formatListTime(message.receivedAt)}
                     </span>
@@ -904,14 +1011,40 @@ export function DashboardPage() {
                       {message.subject || "(无主题)"}
                     </span>
                   </div>
+                  {showMailbox ? (
+                    <div className="mt-1 flex min-w-0">
+                      <MailboxChip address={message.mailbox ?? ""} />
+                    </div>
+                  ) : null}
                   <div className="mt-1 flex items-center gap-2">
                     <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                       {message.preview || "暂无摘要"}
                     </span>
                     {message.verificationCode ? (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        <KeyRound className="h-3 w-3" />
-                        {message.verificationCode}
+                      // 列表里直接点验证码即可复制，不用打开邮件（不触发选中邮件）
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        title="点击复制验证码"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          void copyCode(message.verificationCode ?? "")
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            void copyCode(message.verificationCode ?? "")
+                          }
+                        }}
+                        className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold transition ${
+                          copiedCode === message.verificationCode
+                            ? "bg-emerald-500 text-white"
+                            : "bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/25 hover:ring-1 hover:ring-emerald-500/40 dark:text-emerald-300"
+                        }`}
+                      >
+                        {copiedCode === message.verificationCode ? <Check className="h-3 w-3" /> : <KeyRound className="h-3 w-3" />}
+                        {copiedCode === message.verificationCode ? "已复制" : message.verificationCode}
                       </span>
                     ) : null}
                   </div>
@@ -934,7 +1067,9 @@ export function DashboardPage() {
                 ? "邮箱配额加载中..."
                 : "暂无配额信息"}
           </span>
-          <span className="shrink-0">{visibleMessages.length} 封</span>
+          <span className="shrink-0">
+            {activeTab === "all" ? `最近 ${visibleMessages.length} 封` : `${visibleMessages.length} 封`}
+          </span>
         </div>
       </div>
     </div>
@@ -997,7 +1132,7 @@ export function DashboardPage() {
               <div className="space-y-1.5">
                 <p className="truncate text-sm leading-6 text-muted-foreground">
                   <span className="font-medium text-foreground">
-                    {activeTab === "inbox" ? "发件人：" : "收件人："}
+                    {isInbox ? "发件人：" : "收件人："}
                   </span>
                   <span className="text-foreground">{collapsedPreview.identity}</span>
                 </p>
@@ -1141,7 +1276,7 @@ export function DashboardPage() {
               {!selectedEmailDetail ? (
                 <EmptyState
                   icon={<MailOpen className="h-6 w-6" />}
-                  title={currentMailbox ? "选择一封邮件开始阅读" : "先选择或生成一个邮箱"}
+                  title={currentMailbox ? "选择一封邮件开始阅读" : "先创建一个邮箱"}
                   description={
                     currentMailbox
                       ? `当前邮箱：${currentMailbox}`
@@ -1154,9 +1289,9 @@ export function DashboardPage() {
                         复制邮箱地址
                       </Button>
                     ) : (
-                      <Button size="sm" className="rounded-xl" onClick={() => setMailboxDialogOpen(true)}>
+                      <Button size="sm" className="rounded-xl" onClick={() => navigate("/create")}>
                         <Sparkles className="h-4 w-4" />
-                        生成邮箱
+                        创建邮箱
                       </Button>
                     )
                   }
@@ -1170,7 +1305,7 @@ export function DashboardPage() {
                         {selectedEmailDetail.subject || "(无主题)"}
                       </h2>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        {activeTab === "inbox" ? (
+                        {isInbox ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button variant="ghost" size="icon" className="rounded-xl" onClick={handleDownloadCurrent}>
@@ -1192,27 +1327,25 @@ export function DashboardPage() {
                             </Button>
                           </TooltipTrigger>
                           <TooltipContent side="bottom" sideOffset={8}>
-                            {activeTab === "inbox" ? "删除邮件" : "删除发送记录"}
+                            {isInbox ? "删除邮件" : "删除发送记录"}
                           </TooltipContent>
                         </Tooltip>
                       </div>
                     </div>
 
                     <div className="mt-3 flex items-center gap-3">
-                      <MailIdentityAvatar identity={(activeTab === "inbox" ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? ""} size="lg" />
+                      <MailIdentityAvatar identity={(isInbox ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? ""} size="lg" />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-baseline gap-x-2">
                           <span className="truncate text-sm font-semibold text-foreground">
-                            {splitIdentity((activeTab === "inbox" ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? "").name || "未知"}
+                            {splitIdentity((isInbox ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? "").name || "未知"}
                           </span>
                           <span className="truncate text-xs text-muted-foreground">
-                            {splitIdentity((activeTab === "inbox" ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? "").address}
+                            {splitIdentity((isInbox ? selectedEmailDetail?.sender : selectedEmailDetail?.recipients) ?? "").address}
                           </span>
                         </div>
                         <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                          {activeTab === "inbox" ? "发送至 " : "来自 "}
-                          {currentMailbox || "--"}
-                          {selectedEmailDetail.receivedAt ? ` · ${formatDetailTime(selectedEmailDetail.receivedAt)}` : ""}
+                          {selectedEmailDetail.receivedAt ? formatDetailTime(selectedEmailDetail.receivedAt) : "--"}
                         </div>
                       </div>
                       {canShowHtml ? (
@@ -1227,6 +1360,43 @@ export function DashboardPage() {
                           </TabsList>
                         </Tabs>
                       ) : null}
+                    </div>
+
+                    {/* 收件 / 发件邮箱地址：聚合视图下尤其需要知道这封信是发到哪个邮箱的 */}
+                    <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-secondary/50 px-3 py-2">
+                      <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
+                        {isInbox ? "收件邮箱" : "发件邮箱"}
+                      </span>
+                      <span
+                        className="size-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: `oklch(0.68 0.14 ${identityHue(detailMailbox || "-")})` }}
+                      />
+                      <span className="min-w-0 flex-1 truncate font-mono text-[13px] font-medium text-foreground" title={detailMailbox}>
+                        {detailMailbox || "--"}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 rounded-lg px-2 text-xs"
+                          disabled={!detailMailbox}
+                          onClick={() => void handleCopyAddress(detailMailbox)}
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          复制
+                        </Button>
+                        {activeTab === "all" && detailMailbox ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 rounded-lg px-2 text-xs"
+                            onClick={() => focusMailbox(detailMailbox)}
+                          >
+                            <Inbox className="h-3.5 w-3.5" />
+                            只看此邮箱
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
 
                     {selectedEmailDetail.verificationCode ? (
@@ -1288,7 +1458,7 @@ export function DashboardPage() {
               <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-2.5 md:px-6">
                 <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
                   <Badge variant="secondary" className="rounded-full">
-                    {activeTab === "inbox" ? "收件箱" : "发件箱"}
+                    {activeTab === "all" ? "全部收件" : activeTab === "inbox" ? "收件箱" : "发件箱"}
                   </Badge>
                   {currentMailboxRecord?.isFavorite ? (
                     <Badge variant="secondary" className="gap-1 rounded-full">
@@ -1296,7 +1466,7 @@ export function DashboardPage() {
                       已收藏
                     </Badge>
                   ) : null}
-                  {activeTab === "inbox" && inboxQuery.isFetching && !inboxQuery.isLoading ? (
+                  {isInbox && listQuery.isFetching && !listQuery.isLoading ? (
                     <span className="inline-flex items-center gap-1">
                       <Loader2 className="h-3 w-3 animate-spin" />
                       同步中
@@ -1304,7 +1474,7 @@ export function DashboardPage() {
                   ) : null}
                 </div>
                 <div className="flex items-center gap-2">
-                  {session?.role !== "mailbox" ? (
+                  {session?.role !== "mailbox" && session?.canSend !== false ? (
                     <Button size="sm" className="rounded-xl" onClick={handleOpenCompose} disabled={!currentMailbox}>
                       <Plus className="h-4 w-4" />
                       写邮件
@@ -1381,74 +1551,23 @@ export function DashboardPage() {
               </div>
             </section>
 
-            <section className="grid gap-3 rounded-2xl border border-border p-3">
-              <div className="flex items-center justify-between">
-                <div className="text-sm font-medium text-foreground">新建邮箱</div>
-                <Select value={selectedDomain} onValueChange={setSelectedDomain}>
-                  <SelectTrigger className="h-8 w-auto min-w-[140px] rounded-lg text-xs">
-                    <SelectValue placeholder={domainsLoading ? "域名加载中..." : "选择域名"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {domains.map((domain) => (
-                      <SelectItem key={domain} value={domain}>
-                        @{domain}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="rounded-xl bg-secondary/60 px-3 py-3">
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>随机名称长度</span>
-                  <span className="font-mono font-medium text-foreground">{mailboxLength[0]} 位</span>
-                </div>
-                <Slider
-                  className="mt-3"
-                  value={mailboxLength}
-                  min={8}
-                  max={16}
-                  step={1}
-                  onValueChange={setMailboxLength}
-                />
-              </div>
-              <Button
-                className="rounded-xl"
-                disabled={isMailboxActionBusy || domainsLoading}
-                onClick={() => void handleGenerateMailbox()}
-              >
-                {mailboxAction === "generate" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                {mailboxAction === "generate" ? "生成中..." : "随机生成"}
-              </Button>
-              <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                <div className="h-px flex-1 bg-border" />
-                或自定义前缀
-                <div className="h-px flex-1 bg-border" />
-              </div>
-              <div className="flex gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <Input
-                    value={customLocalPart}
-                    onChange={(event) => setCustomLocalPart(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void handleCreateCustomMailbox()
-                    }}
-                    placeholder="例如 hello"
-                    className="h-10 rounded-xl pr-28"
-                  />
-                  <span className="pointer-events-none absolute right-3 top-1/2 max-w-[104px] -translate-y-1/2 truncate text-xs text-muted-foreground">
-                    @{selectedDomain || "domain"}
-                  </span>
-                </div>
-                <Button
-                  variant="outline"
-                  className="shrink-0 rounded-xl"
-                  disabled={isMailboxActionBusy || domainsLoading || !customLocalPart.trim()}
-                  onClick={handleCreateCustomMailbox}
-                >
-                  {mailboxAction === "create" ? "创建中..." : "创建"}
-                </Button>
-              </div>
-            </section>
+            <button
+              type="button"
+              onClick={() => {
+                setMailboxDialogOpen(false)
+                navigate("/create")
+              }}
+              className="group flex items-center gap-3 rounded-2xl border border-dashed border-primary/30 bg-primary/[0.04] px-4 py-3 text-left transition hover:border-primary/50 hover:bg-primary/[0.08]"
+            >
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium text-foreground">创建新邮箱</span>
+                <span className="block text-xs text-muted-foreground">随机（3 位起）、批量或自定义前缀，在独立页面完成</span>
+              </span>
+              <ArrowRight className="h-4 w-4 text-muted-foreground transition group-hover:translate-x-0.5 group-hover:text-primary" />
+            </button>
 
             <section className="grid gap-2">
               <div className="text-xs font-medium text-muted-foreground">自动转发</div>

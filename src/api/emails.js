@@ -3,11 +3,51 @@
  * @module api/emails
  */
 
-import { getJwtPayload, errorResponse, isStrictAdmin } from './helpers.js';
+import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere } from './helpers.js';
 import { buildMockEmails, buildMockEmailDetail } from './mock.js';
 import { extractEmail } from '../utils/common.js';
 import { getMailboxIdByAddress, getOrCreateMailboxId, recordSentEmail } from '../db/index.js';
 import { parseEmailBody } from '../email/parser.js';
+
+/**
+ * 转成与 received_at（D1 CURRENT_TIMESTAMP）一致的 "YYYY-MM-DD HH:MM:SS" UTC 格式。
+ * 原代码用 toISOString()（中间是 T）做字符串比较，空格 < T，会把阈值当天的邮件误判为过期。
+ */
+function toSqlTime(value) {
+  return new Date(value).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+/** since 参数：毫秒时间戳 / 秒时间戳 / ISO 字符串 */
+function parseSince(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  let ms = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
+  if (/^\d{10}$/.test(raw)) ms *= 1000;
+  return Number.isFinite(ms) && ms > 0 ? toSqlTime(ms) : '';
+}
+
+async function readMessageBody(db, r2, row) {
+  let content = '';
+  let html_content = '';
+  try {
+    if (row.r2_object_key && r2) {
+      const obj = await r2.get(row.r2_object_key);
+      if (obj) {
+        const parsed = await parseEmailBody(await obj.arrayBuffer());
+        content = parsed.text || '';
+        html_content = parsed.html || '';
+      }
+    }
+  } catch (_) { }
+  if (!content && !html_content) {
+    try {
+      const fr = await db.prepare('SELECT content, html_content FROM messages WHERE id = ?').bind(row.id).first();
+      content = fr?.content || '';
+      html_content = fr?.html_content || '';
+    } catch (_) { }
+  }
+  return { content, html_content };
+}
 
 function buildPreview(content = '', htmlContent = '') {
   const plain = String(content || '').trim() || String(htmlContent || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -181,6 +221,96 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
   }
 
+  // 自动化接口：取某个邮箱最新的一封邮件（含正文和验证码）
+  // 参数：mailbox（必填）、since（只看这个时间之后到达的）、wait（最长等待秒数 0-25，期间每 2 秒查一次）、content=0 不返回正文
+  if (path === '/api/emails/latest' && request.method === 'GET') {
+    let mailbox = url.searchParams.get('mailbox') || '';
+    if (isMailboxOnly) {
+      const payload = getJwtPayload(request, options);
+      mailbox = payload?.mailboxAddress || mailbox;
+    }
+    if (!mailbox) return errorResponse('缺少 mailbox 参数', 400);
+    if (isMock) {
+      const [first] = buildMockEmails(1);
+      return Response.json({ found: true, code: first?.verification_code || '', email: first });
+    }
+    try {
+      const normalized = extractEmail(mailbox).trim().toLowerCase();
+      const mailboxId = await getMailboxIdByAddress(db, normalized);
+      if (!mailboxId) return errorResponse('邮箱不存在', 404);
+      const since = parseSince(url.searchParams.get('since'));
+      const wait = Math.max(0, Math.min(25, Number(url.searchParams.get('wait') || 0)));
+      const withContent = url.searchParams.get('content') !== '0';
+      const conditions = ['mailbox_id = ?'];
+      const binds = [mailboxId];
+      if (since) { conditions.push('received_at > ?'); binds.push(since); }
+      if (isMailboxOnly) { conditions.push('received_at >= ?'); binds.push(toSqlTime(Date.now() - 24 * 60 * 60 * 1000)); }
+      const sql = `
+        SELECT id, sender, to_addrs, subject, verification_code, preview, r2_object_key, received_at, is_read
+        FROM messages WHERE ${conditions.join(' AND ')}
+        ORDER BY received_at DESC, id DESC LIMIT 1`;
+      const deadline = Date.now() + wait * 1000;
+      let row = await db.prepare(sql).bind(...binds).first();
+      while (!row && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        row = await db.prepare(sql).bind(...binds).first();
+      }
+      if (!row) return Response.json({ found: false, code: '', email: null });
+      const { r2_object_key, ...email } = row;
+      if (withContent) Object.assign(email, await readMessageBody(db, options.r2, row));
+      email.mailbox = normalized;
+      email.download = r2_object_key ? `/api/email/${row.id}/download` : '';
+      return Response.json({ found: true, code: row.verification_code || '', email });
+    } catch (e) {
+      console.error('查询最新邮件失败:', e);
+      return errorResponse('查询邮件失败', 500);
+    }
+  }
+
+  // 聚合收件：当前账号名下所有邮箱的最新邮件（每条带 mailbox 地址），供「全部收件」视图使用
+  // 只读、新增路径，不影响原有接口；范围与 /api/mailboxes 一致（user_mailboxes），邮箱登录只看自己的邮箱
+  if (path === '/api/emails/recent' && request.method === 'GET') {
+    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
+    if (isMock) {
+      return Response.json(buildMockEmails(6).map((item) => ({ ...item, mailbox: 'demo@example.com' })));
+    }
+    try {
+      const ctx = getAuthContext(request, options);
+      if (isMailboxOnly) {
+        if (!ctx.mailboxId) return Response.json([]);
+        const twentyFourHoursAgo = toSqlTime(Date.now() - 24 * 60 * 60 * 1000);
+        const { results } = await db.prepare(`
+          SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
+          FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+          WHERE m.mailbox_id = ? AND m.received_at >= ?
+          ORDER BY m.received_at DESC
+          LIMIT ?
+        `).bind(ctx.mailboxId, twentyFourHoursAgo, limit).all();
+        return Response.json(results || []);
+      }
+      let uid = ctx.userId;
+      if (!uid && isStrictAdmin(request, options)) {
+        const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
+          .bind(String(options?.adminName || 'admin').toLowerCase()).first();
+        uid = Number(row?.id || 0);
+      }
+      if (!uid) return Response.json([]);
+      const { results } = await db.prepare(`
+        SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
+        FROM user_mailboxes um
+        JOIN messages m ON m.mailbox_id = um.mailbox_id
+        JOIN mailboxes mb ON mb.id = um.mailbox_id
+        WHERE um.user_id = ?
+        ORDER BY m.received_at DESC
+        LIMIT ?
+      `).bind(uid, limit).all();
+      return Response.json(results || []);
+    } catch (e) {
+      console.error('查询聚合收件失败:', e);
+      return errorResponse('查询邮件失败', 500);
+    }
+  }
+
   // 获取邮件列表
   if (path === '/api/emails' && request.method === 'GET') {
     const mailbox = url.searchParams.get('mailbox');
@@ -198,7 +328,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
       let timeFilter = '';
       let timeParam = [];
       if (isMailboxOnly) {
-        const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const twentyFourHoursAgo = toSqlTime(Date.now() - 24 * 60 * 60 * 1000);
         timeFilter = ' AND received_at >= ?';
         timeParam = [twentyFourHoursAgo];
       }
@@ -254,7 +384,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
       let timeFilter = '';
       let timeParam = [];
       if (isMailboxOnly) {
-        const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const twentyFourHoursAgo = toSqlTime(Date.now() - 24 * 60 * 60 * 1000);
         timeFilter = ' AND received_at >= ?';
         timeParam = [twentyFourHoursAgo];
       }
@@ -292,8 +422,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
         return Response.json({ success: true, deletedCount: 0 });
       }
       
-      const result = await db.prepare(`DELETE FROM messages WHERE mailbox_id = ?`).bind(mailboxId).run();
-      const deletedCount = result?.meta?.changes || 0;
+      const deletedCount = await deleteMessagesWhere(db, options.r2, 'mailbox_id = ?', [mailboxId]);
       
       return Response.json({
         success: true,
@@ -334,7 +463,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
       let timeFilter = '';
       let timeParam = [];
       if (isMailboxOnly) {
-        const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const twentyFourHoursAgo = toSqlTime(Date.now() - 24 * 60 * 60 * 1000);
         timeFilter = ' AND received_at >= ?';
         timeParam = [twentyFourHoursAgo];
       }
@@ -351,32 +480,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
       }
       await db.prepare(`UPDATE messages SET is_read = 1 WHERE id = ?`).bind(emailId).run();
       const row = results[0];
-      let content = '';
-      let html_content = '';
-      
-      try {
-        if (row.r2_object_key && r2) {
-          const obj = await r2.get(row.r2_object_key);
-          if (obj) {
-            let raw = '';
-            if (typeof obj.text === 'function') raw = await obj.text();
-            else if (typeof obj.arrayBuffer === 'function') raw = await new Response(await obj.arrayBuffer()).text();
-            else raw = await new Response(obj.body).text();
-            const parsed = parseEmailBody(raw || '');
-            content = parsed.text || '';
-            html_content = parsed.html || '';
-          }
-        }
-      } catch (_) { }
-
-      if ((!content && !html_content)) {
-        try {
-          const fallback = await db.prepare('SELECT content, html_content FROM messages WHERE id = ?').bind(emailId).all();
-          const fr = (fallback?.results || [])[0] || {};
-          content = content || fr.content || '';
-          html_content = html_content || fr.html_content || '';
-        } catch (_) { }
-      }
+      const { content, html_content } = await readMessageBody(db, r2, row);
 
       return Response.json({ ...row, content, html_content, download: row.r2_object_key ? `/api/email/${emailId}/download` : '' });
     } catch (e) {
@@ -400,8 +504,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
     
     try {
-      const result = await db.prepare(`DELETE FROM messages WHERE id = ?`).bind(emailId).run();
-      const deleted = (result?.meta?.changes || 0) > 0;
+      const deleted = (await deleteMessagesWhere(db, options.r2, 'id = ?', [Number(emailId)])) > 0;
       
       return Response.json({
         success: true,
