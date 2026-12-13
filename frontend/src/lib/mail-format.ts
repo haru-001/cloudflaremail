@@ -79,10 +79,92 @@ export function identityHue(identity?: string | null) {
  * - 所有链接默认新窗口打开，不会把控制台页面替换掉
  * - 给裸 HTML 一个干净的默认排版
  */
-export function buildEmailSrcDoc(html: string) {
-  const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base target="_blank"><meta name="referrer" content="no-referrer"><style>html,body{margin:0;padding:0;background:#fff;color:#0f172a;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;word-break:break-word}body{padding:20px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#2563eb}pre{white-space:pre-wrap}</style>`
+/** 统计邮件里的远程资源：远程图片、追踪像素（1×1 / 隐藏图片）、外链样式 */
+export function analyzeRemoteContent(html: string) {
+  const imgs = html.match(/<img\b[^>]*>/gi) ?? []
+  let remoteImages = 0
+  let trackers = 0
+  for (const tag of imgs) {
+    if (!/\bsrc\s*=\s*["']?\s*(https?:)?\/\//i.test(tag)) continue
+    remoteImages += 1
+    if (isTrackingPixel(tag)) trackers += 1
+  }
+  const cssUrls = (html.match(/url\(\s*["']?\s*(https?:)?\/\//gi) ?? []).length
+  const links = (html.match(/<link\b[^>]*href\s*=\s*["']?\s*(https?:)?\/\//gi) ?? []).length
+  return { remoteImages, trackers, total: remoteImages + cssUrls + links }
+}
+
+function isTrackingPixel(tag: string) {
+  const size = (name: string) => {
+    const attr = tag.match(new RegExp(`\\b${name}\\s*=\\s*["']?(\\d+)`, "i"))
+    const style = tag.match(new RegExp(`${name}\\s*:\\s*(\\d+)px`, "i"))
+    return Number(attr?.[1] ?? style?.[1] ?? NaN)
+  }
+  const w = size("width")
+  const h = size("height")
+  return (w <= 2 && h <= 2) || /display\s*:\s*none|visibility\s*:\s*hidden/i.test(tag) || /\/(open|track|pixel|beacon)[^"'\s>]*\.(gif|png)/i.test(tag)
+}
+
+/**
+ * 生成邮件 iframe 的 srcdoc。
+ * blockRemote=true 时用 CSP 禁止加载任何远程资源（图片、CSS 背景、字体、外链样式），防止打开邮件即被追踪；
+ * 无论是否拦截，1×1 追踪像素都会被直接移除。
+ */
+export function buildEmailSrcDoc(html: string, options: { blockRemote?: boolean } = {}) {
+  html = html.replace(/<img\b[^>]*>/gi, (tag) =>
+    /\bsrc\s*=\s*["']?\s*(https?:)?\/\//i.test(tag) && isTrackingPixel(tag) ? "" : tag,
+  )
+  const csp = options.blockRemote
+    ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:">`
+    : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data: cid:; style-src 'unsafe-inline' https:; font-src https: data:">`
+  const head = `${csp}<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base target="_blank"><meta name="referrer" content="no-referrer"><style>html,body{margin:0;padding:0;background:#fff;color:#0f172a;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;word-break:break-word}body{padding:20px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#2563eb}pre{white-space:pre-wrap}</style>`
   if (/<head[^>]*>/i.test(html)) {
     return html.replace(/<head[^>]*>/i, (m) => `${m}${head}`)
   }
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`
+}
+
+const CODE_KEYWORDS =
+  "(?:验证码|校验码|驗證碼|动态码|動態碼|确认码|確認碼|激活码|安全码|登录码|登入碼|口令|一次性密码|verification code|security code|login code|sign[- ]?in code|one[- ]?time (?:code|password|passcode)|otp|passcode|pin|code)"
+const CODE_SEP = "\\s*(?:is|是|为|為|:|：)?[\\s:：#=\"'“”「」【】\\[\\]()（）]{0,8}"
+const CODE_TOKEN = "([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){3,11})"
+
+function isPlausibleCode(token: string, directlyAfterColon: boolean) {
+  const clean = token.replace(/-/g, "")
+  if (clean.length < 4 || clean.length > 10) return false
+  const hasDigit = /\d/.test(clean)
+  const isNumeric = /^\d+$/.test(clean)
+  if (isNumeric && clean.length === 4 && /^(19|20)\d{2}$/.test(clean) && !directlyAfterColon) return false
+  if (isNumeric) return true
+  if (hasDigit) {
+    // 字母数字混合：必须紧跟「是 / 为 / is / 冒号」且为大写，避免把「Use code SAVE20」这类优惠码当成验证码
+    return directlyAfterColon && clean === clean.toUpperCase()
+  }
+  // 纯字母验证码（如 KDJFHE）只接受紧跟在冒号后、全大写的
+  return directlyAfterColon && /^[A-Z]{4,8}$/.test(clean)
+}
+
+/**
+ * 前端兜底的验证码提取：后端只识别纯数字验证码，这里补上「关键字 + 字母数字混合」的情况，
+ * 例如「Steam 令牌验证码为 9KX2P」「Your code: AB12-CD34」。后端已识别的值优先。
+ */
+export function extractCodeFromText(...parts: Array<string | undefined | null>) {
+  const text = parts
+    .filter(Boolean)
+    .join(" \n ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, " ")
+    .slice(0, 6000)
+  if (!text.trim()) return ""
+  const forward = new RegExp(`(?<![A-Za-z])${CODE_KEYWORDS}(?![A-Za-z])(${CODE_SEP})${CODE_TOKEN}`, "gi")
+  for (const match of text.matchAll(forward)) {
+    const sep = match[1] ?? ""
+    const token = match[2] ?? ""
+    if (isPlausibleCode(token, /[:：是为為]|\bis\b/i.test(sep))) return token
+  }
+  // 「123456 是你的验证码」「482913 is your code」
+  const backward = new RegExp(`(?<![A-Za-z0-9])(\\d{4,8})(?![A-Za-z0-9])[\\s,，]{0,3}(?:是|为|is|為)?[^\\n]{0,12}?${CODE_KEYWORDS}`, "i")
+  const m = text.match(backward)
+  if (m && isPlausibleCode(m[1], false)) return m[1]
+  return ""
 }

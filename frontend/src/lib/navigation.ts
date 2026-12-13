@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 
-export type AppRoute = "/login" | "/app" | "/create" | "/mailboxes" | "/admin"
+export type AppRoute = "/login" | "/app" | "/create" | "/mailboxes" | "/admin" | "/docs"
 
 /** 控制台的三个视图：全部收件 / 当前邮箱收件 / 发件箱 */
 export type MailTab = "all" | "inbox" | "sent"

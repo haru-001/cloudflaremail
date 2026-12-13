@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { fetchShare, fetchShareDetail, getErrorMessage } from "@/lib/api"
 import {
+  analyzeRemoteContent,
   buildEmailSrcDoc,
   formatDetailTime,
   formatListTime,
@@ -63,7 +64,14 @@ export function SharePage({ token }: { token: string }) {
   })
   const detail = detailQuery.data ?? selected
   const detailHtml = detail?.htmlContent ?? ""
-  const srcDoc = useMemo(() => (detailHtml.trim() ? buildEmailSrcDoc(detailHtml) : ""), [detailHtml])
+  // 防追踪：默认拦截远程图片，点「显示图片」后才加载
+  const [imagesFor, setImagesFor] = useState<number | null>(null)
+  const blockRemote = imagesFor !== selectedId
+  const remoteCount = useMemo(() => analyzeRemoteContent(detailHtml).total, [detailHtml])
+  const srcDoc = useMemo(
+    () => (detailHtml.trim() ? buildEmailSrcDoc(detailHtml, { blockRemote }) : ""),
+    [blockRemote, detailHtml],
+  )
 
   const copy = async (value: string, label: string) => {
     try {
@@ -219,8 +227,19 @@ export function SharePage({ token }: { token: string }) {
                     返回列表
                   </button>
                   <h2 className="text-lg font-semibold leading-snug text-foreground">{detail.subject || "(无主题)"}</h2>
-                  <div className="mt-2 text-xs text-muted-foreground">
-                    {detail.sender} · {formatDetailTime(detail.receivedAt)}
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span className="min-w-0 truncate">
+                      {detail.sender} · {formatDetailTime(detail.receivedAt)}
+                    </span>
+                    {srcDoc && blockRemote && remoteCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setImagesFor(selectedId)}
+                        className="rounded-md bg-amber-500/12 px-1.5 py-0.5 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                      >
+                        已拦截 {remoteCount} 个远程图片 · 显示
+                      </button>
+                    ) : null}
                   </div>
                   {detail.verificationCode ? (
                     <button

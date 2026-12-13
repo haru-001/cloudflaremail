@@ -406,7 +406,7 @@ export function MailboxesPage() {
       }
     >
       <div className="flex h-full min-h-0 flex-col overflow-y-auto">
-        <div className="mx-auto grid w-full max-w-5xl gap-3 p-3 md:p-4">
+        <div className="mx-auto grid w-full max-w-5xl grid-cols-[minmax(0,1fr)] gap-3 p-3 md:p-4">
           {/* 标题 + 筛选 */}
           <section className={`${panelClassName()} p-4`}>
             <div className="flex flex-wrap items-start justify-between gap-3">

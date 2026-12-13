@@ -1,17 +1,15 @@
 import type { ReactNode } from "react"
 import { useState } from "react"
 import {
+  BookOpen,
   LayoutGrid,
-  LogOut,
   Mail,
   Menu,
-  MoonStar,
   Shield,
   Sparkles,
-  SunMedium,
 } from "lucide-react"
 
-import { useTheme } from "@/components/theme-provider"
+import { AccountMenu } from "@/components/account-menu"
 import { Button } from "@/components/ui/button"
 import { FloatingDock } from "@/components/ui/floating-dock"
 import {
@@ -29,6 +27,8 @@ type AppShellProps = {
   children: ReactNode
   headerLeading?: ReactNode
   headerContent?: ReactNode
+  /** 页面专属的设置项，显示在右上角账户菜单里（例如新邮件通知开关） */
+  accountMenuExtra?: ReactNode
 }
 
 const navItems = [
@@ -36,6 +36,7 @@ const navItems = [
   { label: "创建邮箱", route: "/create" as const, icon: Sparkles },
   { label: "邮箱页", route: "/mailboxes" as const, icon: Mail },
   { label: "管理页", route: "/admin" as const, icon: Shield },
+  { label: "API 说明", route: "/docs" as const, icon: BookOpen },
 ]
 
 export function AppShell({
@@ -43,9 +44,9 @@ export function AppShell({
   children,
   headerLeading,
   headerContent,
+  accountMenuExtra,
 }: AppShellProps) {
-  const { resolvedTheme, setTheme } = useTheme()
-  const { logout, session } = useAppState()
+  const { session } = useAppState()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const visibleNavItems = navItems.filter((item) =>
     item.route === "/admin"
@@ -54,32 +55,16 @@ export function AppShell({
         ? session?.role !== "mailbox"
         : true,
   )
-  const dockItems = [
-    ...visibleNavItems.map((item) => {
-      const Icon = item.icon
-      return {
-        title: item.label,
-        active: currentRoute === item.route,
-        onClick: () => navigate(item.route),
-        icon: <Icon className="h-full w-full text-current" />,
-      }
-    }),
-    {
-      title: resolvedTheme === "dark" ? "浅色模式" : "深色模式",
-      onClick: () => setTheme(resolvedTheme === "dark" ? "light" : "dark"),
-      icon:
-        resolvedTheme === "dark" ? (
-          <SunMedium className="h-full w-full text-current" />
-        ) : (
-          <MoonStar className="h-full w-full text-current" />
-        ),
-    },
-    {
-      title: "退出登录",
-      onClick: () => void logout(),
-      icon: <LogOut className="h-full w-full text-current" />,
-    },
-  ]
+  // Dock 只放页面导航；外观和退出登录移到右上角账户菜单
+  const dockItems = visibleNavItems.map((item) => {
+    const Icon = item.icon
+    return {
+      title: item.label,
+      active: currentRoute === item.route,
+      onClick: () => navigate(item.route),
+      icon: <Icon className="h-full w-full text-current" />,
+    }
+  })
 
   return (
     <div className="workspace-root relative flex h-svh overflow-hidden text-foreground">
@@ -109,26 +94,14 @@ export function AppShell({
                   <div className="hidden flex-1 md:block" />
                 )}
 
-                <div className="ml-auto flex items-center gap-2 md:hidden">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTheme(resolvedTheme === "dark" ? "light" : "dark")
-                    }
-                    className="inline-flex items-center gap-2 rounded-full border border-border bg-secondary px-3 py-2 text-xs font-medium text-secondary-foreground transition hover:bg-accent hover:text-accent-foreground"
-                  >
-                    {resolvedTheme === "dark" ? (
-                      <SunMedium className="h-3.5 w-3.5" />
-                    ) : (
-                      <MoonStar className="h-3.5 w-3.5" />
-                    )}
-                    <span>{resolvedTheme === "dark" ? "Light" : "Dark"}</span>
-                  </button>
+                <div className="ml-auto flex items-center gap-2">
+                  <AccountMenu extra={accountMenuExtra} />
                   <Button
                     variant="outline"
                     size="icon"
-                    className="rounded-xl"
+                    className="rounded-xl md:hidden"
                     onClick={() => setMobileMenuOpen((value) => !value)}
+                    aria-label="打开导航"
                   >
                     <Menu className="h-4 w-4" />
                   </Button>
@@ -161,7 +134,7 @@ export function AppShell({
         <SheetContent side="right" className="w-[260px] border-l bg-popover p-0 text-popover-foreground">
           <SheetHeader className="border-b border-border">
             <SheetTitle>Workspace</SheetTitle>
-            <SheetDescription>页面导航与会话操作</SheetDescription>
+            <SheetDescription>页面导航</SheetDescription>
           </SheetHeader>
           <div className="flex flex-col gap-2 p-3">
             {visibleNavItems.map((item) => {
@@ -185,17 +158,6 @@ export function AppShell({
                 </button>
               )
             })}
-            <button
-              type="button"
-              onClick={() => {
-                void logout()
-                setMobileMenuOpen(false)
-              }}
-              className="mt-2 flex items-center gap-2 rounded-xl border border-border px-3 py-2.5 text-left text-sm text-muted-foreground transition hover:bg-accent hover:text-destructive"
-            >
-              <LogOut className="h-4 w-4" />
-              退出登录
-            </button>
           </div>
         </SheetContent>
       </Sheet>

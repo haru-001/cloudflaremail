@@ -14,6 +14,9 @@ const DashboardPage = lazy(() =>
 const LoginPage = lazy(() =>
   import("@/pages/login-page").then((module) => ({ default: module.LoginPage })),
 )
+const ApiDocsPage = lazy(() =>
+  import("@/pages/api-docs-page").then((module) => ({ default: module.ApiDocsPage })),
+)
 const SharePage = lazy(() =>
   import("@/pages/share-page").then((module) => ({ default: module.SharePage })),
 )
@@ -132,6 +135,12 @@ function AppRouter() {
       return (
         <Suspense fallback={<AppFallback />}>
           <MailboxesPage />
+        </Suspense>
+      )
+    case "/docs":
+      return (
+        <Suspense fallback={<AppFallback />}>
+          <ApiDocsPage />
         </Suspense>
       )
     case "/admin":

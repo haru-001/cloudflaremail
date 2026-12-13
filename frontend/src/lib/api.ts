@@ -1,4 +1,5 @@
 import type { MailMessage, MailboxRecord, UserRecord } from "@/lib/mock-mail"
+import { extractCodeFromText } from "@/lib/mail-format"
 
 // 模拟数据按需动态加载，生产包不会在首屏加载它
 const loadMock = () => import("@/lib/mock-mail")
@@ -172,7 +173,12 @@ function mapEmail(item: ApiEmailListItem, mailbox: string, mode: "inbox" | "sent
     receivedAt: item.received_at ?? item.created_at ?? "",
     content: item.content ?? item.text_content ?? item.html_content ?? item.preview ?? "",
     htmlContent: item.html_content ?? undefined,
-    verificationCode: item.verification_code,
+    // 后端只识别纯数字验证码；没识别到时前端按关键字再截取一次（支持字母数字混合）
+    verificationCode:
+      item.verification_code ||
+      (mode === "inbox"
+        ? extractCodeFromText(item.subject, item.preview, item.content ?? item.text_content) || undefined
+        : undefined),
     status: item.status === "delivered" || item.status === "queued" ? item.status : undefined,
     downloadUrl: item.download || undefined,
     isRead: mode === "sent" ? true : Boolean(item.is_read),
@@ -524,10 +530,27 @@ export async function deleteSentEmail(id: number) {
 }
 
 export type EmailHeader = { name: string; value: string }
+export type UnsubscribeInfo = { oneClick: boolean; url: string; mailto: string } | null
 
-/** 原始邮件头（后端只读取 .eml 的前 64KB） */
+/** 原始邮件头（后端只读取 .eml 的前 64KB），附带解析好的退订方式 */
 export async function fetchEmailHeaders(id: number) {
-  return requestJson<{ headers: EmailHeader[]; raw?: string }>(`/api/email/${id}/headers`)
+  return requestJson<{ headers: EmailHeader[]; raw?: string; unsubscribe?: UnsubscribeInfo }>(`/api/email/${id}/headers`)
+}
+
+/** 一键退订：服务端按 RFC 8058 代为请求；不支持一键时返回退订链接或 mailto */
+export async function unsubscribeEmail(id: number) {
+  return requestJson<{ method: "one-click" | "url" | "mailto" | "none"; ok?: boolean; url?: string; mailto?: string }>(
+    `/api/email/${id}/unsubscribe`,
+    { method: "POST" },
+  )
+}
+
+/** 跨邮箱搜索（主题 / 发件人 / 摘要 / 验证码 / 收件地址） */
+export async function searchInbox(q: string, limit = 60) {
+  const items = await requestJson<ApiEmailListItem[]>(
+    `/api/emails/search?${new URLSearchParams({ q, limit: String(limit) }).toString()}`,
+  )
+  return (items ?? []).map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
 }
 
 export type MailboxShare = { url: string; token: string; mailbox: string; expires_at: string }

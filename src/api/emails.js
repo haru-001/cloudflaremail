@@ -26,6 +26,45 @@ function parseSince(value) {
   return Number.isFinite(ms) && ms > 0 ? toSqlTime(ms) : '';
 }
 
+/**
+ * 读取原始邮件头：只取 R2 中 .eml 的前 64KB，按 RFC 5322 展开折行
+ * @returns {Promise<{headers: Array<{name:string,value:string}>, raw: string}>}
+ */
+async function readRawHeaders(r2, key) {
+  if (!r2 || !key) return { headers: [], raw: '' };
+  const obj = await r2.get(key, { range: { offset: 0, length: 65536 } });
+  if (!obj) return { headers: [], raw: '' };
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(await obj.arrayBuffer());
+  const end = text.search(/\r?\n\r?\n/);
+  const raw = end >= 0 ? text.slice(0, end) : text;
+  const headers = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (/^[ \t]/.test(line) && headers.length) {
+      headers[headers.length - 1].value += ' ' + line.trim();
+    } else {
+      const idx = line.indexOf(':');
+      if (idx > 0) headers.push({ name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() });
+    }
+  }
+  return { headers, raw };
+}
+
+/**
+ * 解析退订方式（RFC 2369 List-Unsubscribe + RFC 8058 一键退订）
+ * @returns {{oneClick: boolean, url: string, mailto: string}|null}
+ */
+function parseUnsubscribe(headers = []) {
+  const find = (name) => headers.find((h) => h.name.toLowerCase() === name)?.value || '';
+  const list = find('list-unsubscribe');
+  if (!list) return null;
+  const entries = [...list.matchAll(/<([^>]+)>/g)].map((m) => m[1].trim());
+  const url = entries.find((e) => /^https:\/\//i.test(e)) || entries.find((e) => /^http:\/\//i.test(e)) || '';
+  const mailto = entries.find((e) => /^mailto:/i.test(e)) || '';
+  if (!url && !mailto) return null;
+  const oneClick = /One-Click/i.test(find('list-unsubscribe-post')) && /^https:\/\//i.test(url);
+  return { oneClick, url, mailto };
+}
+
 export async function readMessageBody(db, r2, row) {
   let content = '';
   let html_content = '';
@@ -269,6 +308,48 @@ export async function handleEmailsApi(request, db, url, path, options) {
 
   // 聚合收件：当前账号名下所有邮箱的最新邮件（每条带 mailbox 地址），供「全部收件」视图使用
   // 只读、新增路径，不影响原有接口；范围与 /api/mailboxes 一致（user_mailboxes），邮箱登录只看自己的邮箱
+  // 跨邮箱搜索：在名下所有邮箱里按主题 / 发件人 / 摘要 / 验证码 / 收件地址搜索
+  if (path === '/api/emails/search' && request.method === 'GET') {
+    const q = String(url.searchParams.get('q') || '').trim().slice(0, 100);
+    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
+    if (!q) return Response.json([]);
+    if (isMock) return Response.json([]);
+    const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+    const where = `(m.subject LIKE ?1 ESCAPE '\\' OR m.sender LIKE ?1 ESCAPE '\\' OR m.preview LIKE ?1 ESCAPE '\\' OR m.verification_code LIKE ?1 ESCAPE '\\' OR mb.address LIKE ?1 ESCAPE '\\')`;
+    try {
+      const ctx = getAuthContext(request, options);
+      if (isMailboxOnly) {
+        if (!ctx.mailboxId) return Response.json([]);
+        const { results } = await db.prepare(`
+          SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
+          FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+          WHERE m.mailbox_id = ?2 AND ${where}
+          ORDER BY m.received_at DESC LIMIT ?3
+        `).bind(like, ctx.mailboxId, limit).all();
+        return Response.json(results || []);
+      }
+      let uid = ctx.userId;
+      if (!uid && isStrictAdmin(request, options)) {
+        const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
+          .bind(String(options?.adminName || 'admin').toLowerCase()).first();
+        uid = Number(row?.id || 0);
+      }
+      if (!uid) return Response.json([]);
+      const { results } = await db.prepare(`
+        SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
+        FROM user_mailboxes um
+        JOIN messages m ON m.mailbox_id = um.mailbox_id
+        JOIN mailboxes mb ON mb.id = um.mailbox_id
+        WHERE um.user_id = ?2 AND ${where}
+        ORDER BY m.received_at DESC LIMIT ?3
+      `).bind(like, uid, limit).all();
+      return Response.json(results || []);
+    } catch (e) {
+      console.error('搜索邮件失败:', e);
+      return errorResponse('搜索失败', 500);
+    }
+  }
+
   if (path === '/api/emails/recent' && request.method === 'GET') {
     const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
     if (isMock) {
@@ -447,25 +528,43 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
     const row = await db.prepare('SELECT r2_object_key FROM messages WHERE id = ?').bind(id).first();
     if (!row) return errorResponse('未找到邮件', 404);
-    if (!row.r2_object_key || !r2) return Response.json({ headers: [], raw: '' });
     try {
-      const obj = await r2.get(row.r2_object_key, { range: { offset: 0, length: 65536 } });
-      if (!obj) return Response.json({ headers: [], raw: '' });
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(await obj.arrayBuffer());
-      const end = text.search(/\r?\n\r?\n/);
-      const raw = end >= 0 ? text.slice(0, end) : text;
-      const headers = [];
-      for (const line of raw.split(/\r?\n/)) {
-        if (/^[ \t]/.test(line) && headers.length) {
-          headers[headers.length - 1].value += ' ' + line.trim();
-        } else {
-          const idx = line.indexOf(':');
-          if (idx > 0) headers.push({ name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() });
-        }
-      }
-      return Response.json({ headers, raw });
+      const { headers, raw } = await readRawHeaders(r2, row.r2_object_key);
+      return Response.json({ headers, raw, unsubscribe: parseUnsubscribe(headers) });
     } catch (e) {
       return errorResponse('读取邮件头失败', 500);
+    }
+  }
+
+  // 一键退订：按 RFC 8058 由服务端代为 POST，不暴露用户 IP；不支持一键时返回退订链接 / mailto 交给前端
+  if (request.method === 'POST' && path.startsWith('/api/email/') && path.endsWith('/unsubscribe')) {
+    if (isMock) return Response.json({ method: 'one-click', ok: true });
+    const id = path.split('/')[3];
+    const row = await db.prepare('SELECT r2_object_key FROM messages WHERE id = ?').bind(id).first();
+    if (!row) return errorResponse('未找到邮件', 404);
+    try {
+      const { headers } = await readRawHeaders(r2, row.r2_object_key);
+      const unsub = parseUnsubscribe(headers);
+      if (!unsub) return Response.json({ method: 'none' });
+      if (unsub.oneClick) {
+        try {
+          const resp = await fetch(unsub.url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: 'List-Unsubscribe=One-Click',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(8000),
+          });
+          if (resp.status < 400) return Response.json({ method: 'one-click', ok: true, status: resp.status });
+          return Response.json({ method: 'url', ok: false, status: resp.status, url: unsub.url, mailto: unsub.mailto });
+        } catch (_) {
+          return Response.json({ method: 'url', ok: false, url: unsub.url, mailto: unsub.mailto });
+        }
+      }
+      if (unsub.url) return Response.json({ method: 'url', url: unsub.url, mailto: unsub.mailto });
+      return Response.json({ method: 'mailto', mailto: unsub.mailto });
+    } catch (e) {
+      return errorResponse('退订失败', 500);
     }
   }
 

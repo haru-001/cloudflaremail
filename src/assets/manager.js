@@ -9,7 +9,7 @@
 export class AssetManager {
   constructor() {
     this.entryPath = '/index.html';
-    this.spaRoutes = new Set(['/', '/index.html', '/login', '/app', '/create', '/mailboxes', '/admin']);
+    this.spaRoutes = new Set(['/', '/index.html', '/login', '/app', '/create', '/mailboxes', '/admin', '/docs']);
     // 带参数的前端路由（如分享页 /share/<token>）
     this.spaPrefixes = ['/share/'];
     this.staticPrefixes = ['/assets/'];
