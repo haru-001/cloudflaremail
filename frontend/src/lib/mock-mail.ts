@@ -33,6 +33,7 @@ export type UserRecord = {
   username: string
   role: "admin" | "user"
   mailboxCount: number
+  mailboxLimit?: number
   canSend: boolean
   createdAt: string
 }

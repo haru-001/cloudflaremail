@@ -8,6 +8,7 @@ import { handleApiRequest } from '../api/index.js';
 import { getDatabaseWithValidation } from '../db/index.js';
 import { verifyPassword, hashPassword, isLegacyPasswordHash, timingSafeEqual } from '../utils/common.js';
 import { handleEmailReceive } from '../email/receiver.js';
+import { handleSharePublic } from '../api/share.js';
 
 /**
  * 创建并配置路由器
@@ -201,6 +202,18 @@ export function createRouter() {
     return Response.json(response);
   });
 
+  // =================== 邮箱只读分享（公开，凭令牌）===================
+  router.get('/api/share/*', async (context) => {
+    const { request, env } = context;
+    let DB;
+    try {
+      DB = await getDatabaseWithValidation(env);
+    } catch (error) {
+      return new Response('数据库连接失败', { status: 500 });
+    }
+    return handleSharePublic(request, DB, env);
+  });
+
   // =================== API路由委托 ===================
   router.get('/api/*', async (context) => {
     return await delegateApiRequest(context);
@@ -296,7 +309,9 @@ async function delegateApiRequest(context) {
     resendApiKey: RESEND_API_KEY,
     adminName: ADMIN_NAME,
     r2: env.MAIL_EML,
-    authPayload
+    authPayload,
+    // 用于签发邮箱只读分享链接
+    shareSecret: String(env.JWT_TOKEN || env.JWT_SECRET || '').trim()
   });
 }
 

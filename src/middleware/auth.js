@@ -249,6 +249,10 @@ export async function authMiddleware(context) {
   if (publicPaths.includes(url.pathname)) {
     return null;
   }
+  // 邮箱只读分享：凭签名令牌访问，由 api/share.js 自行校验
+  if (url.pathname.startsWith('/api/share/') && request.method === 'GET') {
+    return null;
+  }
 
   const JWT_TOKEN = String(env.JWT_TOKEN || env.JWT_SECRET || '').trim();
   // API 根令牌：优先用独立的 ADMIN_TOKEN；未配置时兼容旧行为，继续接受 JWT_TOKEN

@@ -1,25 +1,30 @@
-import { useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import {
-  type ColumnDef,
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-} from "@tanstack/react-table"
 import {
   ArrowLeft,
   ArrowRight,
+  AtSign,
+  Check,
+  Clock,
+  Copy,
+  Forward,
+  Inbox,
   KeyRound,
+  Link2,
+  LogIn,
+  MoreHorizontal,
   Pin,
   Search,
-  ShieldCheck,
+  Sparkles,
   Star,
   Trash2,
+  X,
 } from "lucide-react"
+import type React from "react"
 import { toast } from "sonner"
 
 import { AppShell } from "@/components/app-shell"
-import { Badge } from "@/components/ui/badge"
+import { ShareMailboxDialog } from "@/components/share-mailbox-dialog"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import {
@@ -31,14 +36,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   batchFavoriteMailboxesByAddress,
   batchForwardMailboxesByAddress,
@@ -52,10 +50,14 @@ import {
   toggleMailboxLogin,
 } from "@/lib/api"
 import { useAppState } from "@/lib/app-state"
-import { navigate } from "@/lib/navigation"
+import { identityHue, parseServerDate } from "@/lib/mail-format"
+import { navigate, openDashboardTab } from "@/lib/navigation"
 import { type MailboxRecord } from "@/lib/mock-mail"
+import { copyText } from "@/lib/utils"
 
 const PAGE_SIZE = 12
+
+type FilterKey = "all" | "favorite" | "forward"
 
 type ConfirmState = {
   open: boolean
@@ -74,191 +76,73 @@ type ConfirmActionConfig = {
   action: () => Promise<void> | void
 }
 
-const columns = (
-  canManage: boolean,
-  selectedAddresses: string[],
-  onToggleSelectAll: () => void,
-  onToggleSelectOne: (address: string) => void,
-  onToggleLogin: (mailbox: MailboxRecord) => void,
-  onPinMailbox: (mailbox: MailboxRecord) => void,
-  onFavoriteMailbox: (mailbox: MailboxRecord) => void,
-  onResetPassword: (mailbox: MailboxRecord) => void,
-  onOpenPasswordDialog: (mailbox: MailboxRecord) => void,
-  onDeleteMailbox: (mailbox: MailboxRecord) => void,
-): ColumnDef<MailboxRecord>[] => [
-  ...(canManage
-    ? [
-        {
-          id: "select",
-          header: () => (
-            <input
-              type="checkbox"
-              className="size-4 rounded border-slate-300"
-              checked={selectedAddresses.length > 0}
-              onChange={onToggleSelectAll}
-              aria-label="选择当前页全部邮箱"
-            />
-          ),
-          cell: ({ row }: { row: { original: MailboxRecord } }) => (
-            <input
-              type="checkbox"
-              className="size-4 rounded border-slate-300"
-              checked={selectedAddresses.includes(row.original.address)}
-              onChange={(event) => {
-                event.stopPropagation()
-                onToggleSelectOne(row.original.address)
-              }}
-              aria-label={`选择邮箱 ${row.original.address}`}
-            />
-          ),
-        } satisfies ColumnDef<MailboxRecord>,
-      ]
-    : []),
-  {
-    accessorKey: "address",
-    header: "邮箱地址",
-    cell: ({ row }) => (
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <div className="truncate font-medium text-foreground">
-            {row.original.address}
-          </div>
-          {row.original.isPinned ? (
-            <Badge variant="secondary" className="rounded-full">
-              <Pin className="h-3.5 w-3.5" />
-              置顶
-            </Badge>
-          ) : null}
-        </div>
-        <div className="truncate text-xs text-muted-foreground">
-          {row.original.createdAt}
-        </div>
-      </div>
-    ),
-  },
-  {
-    accessorKey: "category",
-    header: "类型",
-    cell: ({ row }) => (
-      <Badge variant="secondary" className="rounded-full border-0 capitalize">
-        {row.original.category}
-      </Badge>
-    ),
-  },
-  {
-    accessorKey: "forwardTo",
-    header: "转发",
-    cell: ({ row }) => (
-      <div className="max-w-[220px] truncate text-sm text-muted-foreground">
-        {row.original.forwardTo ?? "未设置"}
-      </div>
-    ),
-  },
-  {
-    accessorKey: "isFavorite",
-    header: "收藏",
-    cell: ({ row }) => (
-      <Button
-        variant={row.original.isFavorite ? "default" : "outline"}
-        size="sm"
-        className="h-8 rounded-xl"
-        disabled={!canManage}
-        onClick={(event) => {
-          event.stopPropagation()
-          onFavoriteMailbox(row.original)
-        }}
-      >
-        <Star className="h-4 w-4" />
-        {row.original.isFavorite ? "已收藏" : "收藏"}
-      </Button>
-    ),
-  },
-  {
-    accessorKey: "canLogin",
-    header: "登录",
-    cell: ({ row }) => (
-      <Button
-        variant={row.original.canLogin ? "default" : "outline"}
-        size="sm"
-        className="h-8 rounded-xl"
-        disabled={!canManage}
-        onClick={(event) => {
-          event.stopPropagation()
-          onToggleLogin(row.original)
-        }}
-      >
-        {row.original.canLogin ? "允许" : "禁用"}
-      </Button>
-    ),
-  },
-  ...(canManage
-    ? [
-        {
-          id: "actions",
-          header: "操作",
-          cell: ({ row }: { row: { original: MailboxRecord } }) => (
-            <div className="flex items-center justify-end gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 rounded-xl"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onResetPassword(row.original)
-                }}
-              >
-                <KeyRound className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 rounded-xl"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onOpenPasswordDialog(row.original)
-                }}
-              >
-                改密
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 rounded-xl"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onPinMailbox(row.original)
-                }}
-              >
-                <ShieldCheck className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 rounded-xl text-destructive hover:text-destructive"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onDeleteMailbox(row.original)
-                }}
-              >
-                <Trash2 className="h-4 w-4" />
-              </Button>
-            </div>
-          ),
-        } satisfies ColumnDef<MailboxRecord>,
-      ]
-    : []),
-]
+function panelClassName() {
+  return "workspace-panel rounded-2xl border border-border shadow-[0_8px_30px_color-mix(in_oklab,var(--color-foreground)_6%,transparent)]"
+}
+
+function formatCreated(value: string) {
+  const date = parseServerDate(value)
+  if (!date) return value || "--"
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/** 有效期剩余：返回文案和是否快到期（24 小时内） */
+function describeExpiry(expiresAt?: string | null) {
+  if (!expiresAt) return null
+  const date = parseServerDate(expiresAt)
+  if (!date) return null
+  const diff = date.getTime() - Date.now()
+  if (diff <= 0) return { label: "已过期", urgent: true }
+  const hours = Math.floor(diff / 3_600_000)
+  if (hours >= 48) return { label: `${Math.floor(hours / 24)} 天后到期`, urgent: false }
+  if (hours >= 1) return { label: `${hours} 小时后到期`, urgent: hours < 24 }
+  return { label: `${Math.max(1, Math.floor(diff / 60_000))} 分钟后到期`, urgent: true }
+}
+
+function StatusPill({
+  icon,
+  children,
+  tone = "muted",
+  title,
+}: {
+  icon: React.ReactNode
+  children: React.ReactNode
+  tone?: "muted" | "primary" | "amber" | "emerald" | "rose"
+  title?: string
+}) {
+  const toneClass = {
+    muted: "bg-muted text-muted-foreground",
+    primary: "bg-primary/10 text-primary",
+    amber: "bg-amber-500/12 text-amber-700 dark:text-amber-300",
+    emerald: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+    rose: "bg-rose-500/12 text-rose-700 dark:text-rose-300",
+  }[tone]
+  return (
+    <span title={title} className={`inline-flex max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4 ${toneClass}`}>
+      <span className="shrink-0 [&_svg]:h-3 [&_svg]:w-3">{icon}</span>
+      <span className="truncate">{children}</span>
+    </span>
+  )
+}
 
 export function MailboxesPage() {
   const queryClient = useQueryClient()
-  const { search, setSearch, selectMailbox, session } = useAppState()
+  const { search, setSearch, selectMailbox, session, domains } = useAppState()
   const [page, setPage] = useState(1)
+  const [filter, setFilter] = useState<FilterKey>("all")
+  const [domainFilter, setDomainFilter] = useState("")
   const [selectedAddresses, setSelectedAddresses] = useState<string[]>([])
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false)
   const [passwordTarget, setPasswordTarget] = useState<MailboxRecord | null>(null)
   const [newPassword, setNewPassword] = useState("")
   const [forwardDialogOpen, setForwardDialogOpen] = useState(false)
   const [batchForwardAddress, setBatchForwardAddress] = useState("")
+  const [shareAddress, setShareAddress] = useState("")
+  const [shareOpen, setShareOpen] = useState(false)
+  const [menuFor, setMenuFor] = useState<string | null>(null)
+  const [copiedAddress, setCopiedAddress] = useState<string | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [confirmState, setConfirmState] = useState<ConfirmState>({
     open: false,
@@ -270,22 +154,37 @@ export function MailboxesPage() {
   })
 
   const mailboxesQuery = useQuery({
-    queryKey: ["mailboxes-page", page, search],
+    queryKey: ["mailboxes-page", page, search, filter, domainFilter],
     queryFn: () =>
       fetchMailboxesPage({
         page,
         size: PAGE_SIZE,
         q: search.trim() || undefined,
+        domain: domainFilter || undefined,
+        favorite: filter === "favorite" ? true : undefined,
+        forward: filter === "forward" ? true : undefined,
       }),
   })
 
-  const rows = mailboxesQuery.data?.list ?? []
+  // 点击菜单外部时关闭「更多」菜单
+  useEffect(() => {
+    if (!menuFor) return
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuFor(null)
+    }
+    window.addEventListener("mousedown", onDown)
+    return () => window.removeEventListener("mousedown", onDown)
+  }, [menuFor])
+
+  const rows = useMemo(() => mailboxesQuery.data?.list ?? [], [mailboxesQuery.data])
   const total = mailboxesQuery.data?.total ?? 0
   const hasMore = mailboxesQuery.data?.hasMore ?? false
   const totalPages = Math.max(1, hasMore ? page + 1 : Math.ceil(Math.max(total, 1) / PAGE_SIZE))
   const allPageSelected =
     rows.length > 0 && rows.every((mailbox) => selectedAddresses.includes(mailbox.address))
   const canManageMailboxes = session?.role === "admin"
+  const canShare = session?.role === "admin" || session?.role === "user"
+  const canCreate = session?.role !== "mailbox" && session?.role !== "guest"
 
   const openConfirmDialog = ({
     title,
@@ -294,32 +193,26 @@ export function MailboxesPage() {
     confirmVariant = "default",
     action,
   }: ConfirmActionConfig) => {
-    setConfirmState({
-      open: true,
-      title,
-      description,
-      confirmLabel,
-      confirmVariant,
-      action,
-    })
+    setConfirmState({ open: true, title, description, confirmLabel, confirmVariant, action })
   }
 
   const handleConfirmAction = async () => {
-    if (!confirmState.action) {
-      return
-    }
-
+    if (!confirmState.action) return
     try {
       setConfirmBusy(true)
       await confirmState.action()
-      setConfirmState((current) => ({
-        ...current,
-        open: false,
-        action: null,
-      }))
+      setConfirmState((current) => ({ ...current, open: false, action: null }))
     } finally {
       setConfirmBusy(false)
     }
+  }
+
+  const refreshMailboxQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
+      queryClient.invalidateQueries({ queryKey: ["mailboxes"] }),
+      queryClient.invalidateQueries({ queryKey: ["quota"] }),
+    ])
   }
 
   const handleToggleLogin = async (mailbox: MailboxRecord) => {
@@ -342,10 +235,10 @@ export function MailboxesPage() {
     }
   }
 
-  const handleDeleteMailbox = async (mailbox: MailboxRecord) => {
+  const handleDeleteMailbox = (mailbox: MailboxRecord) => {
     openConfirmDialog({
       title: "删除邮箱",
-      description: `确认后将删除 ${mailbox.address}。`,
+      description: `确认后将删除 ${mailbox.address} 以及它的所有邮件，无法恢复。`,
       confirmLabel: "确认删除",
       confirmVariant: "destructive",
       action: async () => {
@@ -361,19 +254,9 @@ export function MailboxesPage() {
     })
   }
 
-  const refreshMailboxQueries = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
-      queryClient.invalidateQueries({ queryKey: ["mailboxes"] }),
-      queryClient.invalidateQueries({ queryKey: ["quota"] }),
-    ])
-  }
-
   const toggleSelectOne = (address: string) => {
     setSelectedAddresses((current) =>
-      current.includes(address)
-        ? current.filter((item) => item !== address)
-        : [...current, address],
+      current.includes(address) ? current.filter((item) => item !== address) : [...current, address],
     )
   }
 
@@ -395,10 +278,10 @@ export function MailboxesPage() {
     }
   }
 
-  const handleResetPassword = async (mailbox: MailboxRecord) => {
+  const handleResetPassword = (mailbox: MailboxRecord) => {
     openConfirmDialog({
       title: "重置邮箱密码",
-      description: `确认后将重置 ${mailbox.address} 的密码。`,
+      description: `确认后将把 ${mailbox.address} 的登录密码重置为默认值。`,
       confirmLabel: "确认重置",
       action: async () => {
         try {
@@ -418,10 +301,7 @@ export function MailboxesPage() {
   }
 
   const handleChangePassword = async () => {
-    if (!passwordTarget || !newPassword.trim()) {
-      return
-    }
-
+    if (!passwordTarget || !newPassword.trim()) return
     try {
       await changeMailboxPassword(passwordTarget.address, newPassword.trim())
       setPasswordDialogOpen(false)
@@ -434,11 +314,7 @@ export function MailboxesPage() {
   }
 
   const handleBatchToggleLogin = async (canLogin: boolean) => {
-    if (selectedAddresses.length === 0) {
-      toast.error("请先选择邮箱")
-      return
-    }
-
+    if (selectedAddresses.length === 0) return
     try {
       await batchToggleMailboxLogin(selectedAddresses, canLogin)
       await refreshMailboxQueries()
@@ -449,11 +325,7 @@ export function MailboxesPage() {
   }
 
   const handleBatchFavorite = async (isFavorite: boolean) => {
-    if (selectedAddresses.length === 0) {
-      toast.error("请先选择邮箱")
-      return
-    }
-
+    if (selectedAddresses.length === 0) return
     try {
       await batchFavoriteMailboxesByAddress(selectedAddresses, isFavorite)
       await refreshMailboxQueries()
@@ -464,11 +336,7 @@ export function MailboxesPage() {
   }
 
   const handleBatchForward = async () => {
-    if (selectedAddresses.length === 0) {
-      toast.error("请先选择邮箱")
-      return
-    }
-
+    if (selectedAddresses.length === 0) return
     try {
       await batchForwardMailboxesByAddress(selectedAddresses, batchForwardAddress.trim() || null)
       setForwardDialogOpen(false)
@@ -480,29 +348,49 @@ export function MailboxesPage() {
     }
   }
 
-  const table = useReactTable({
-    data: rows,
-    columns: columns(
-      canManageMailboxes,
-      selectedAddresses,
-      toggleSelectAll,
-      toggleSelectOne,
-      handleToggleLogin,
-      handlePinMailbox,
-      handleFavoriteMailbox,
-      handleResetPassword,
-      handleOpenPasswordDialog,
-      handleDeleteMailbox,
-    ),
-    getCoreRowModel: getCoreRowModel(),
-  })
+  const handleBatchCopy = async () => {
+    if (selectedAddresses.length === 0) return
+    try {
+      await copyText(selectedAddresses.join("\n"))
+      toast.success(`已复制 ${selectedAddresses.length} 个地址`)
+    } catch {
+      toast.error("复制失败")
+    }
+  }
+
+  const handleCopy = async (address: string) => {
+    try {
+      await copyText(address)
+      setCopiedAddress(address)
+      window.setTimeout(() => setCopiedAddress((current) => (current === address ? null : current)), 1500)
+      toast.success("邮箱地址已复制")
+    } catch {
+      toast.error("复制失败")
+    }
+  }
+
+  const openInbox = (address: string) => {
+    selectMailbox(address)
+    openDashboardTab("inbox")
+  }
+
+  const changeFilter = (next: FilterKey) => {
+    setFilter(next)
+    setPage(1)
+  }
+
+  const filterTabs: { key: FilterKey; label: string; icon: React.ReactNode }[] = [
+    { key: "all", label: "全部", icon: <Inbox className="h-3.5 w-3.5" /> },
+    { key: "favorite", label: "已收藏", icon: <Star className="h-3.5 w-3.5" /> },
+    { key: "forward", label: "已设转发", icon: <Forward className="h-3.5 w-3.5" /> },
+  ]
 
   return (
     <AppShell
       currentRoute="/mailboxes"
       headerContent={
         <div className="flex w-full items-center justify-end">
-          <div className="relative w-full md:max-w-[320px]">
+          <div className="relative w-full md:max-w-[360px]">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={search}
@@ -510,106 +398,292 @@ export function MailboxesPage() {
                 setSearch(event.target.value)
                 setPage(1)
               }}
-              className="workspace-search h-10 rounded-2xl border-border pl-9 shadow-[0_10px_30px_color-mix(in_oklab,var(--color-foreground)_6%,transparent)]"
-              placeholder="搜索邮箱"
+              className="workspace-search h-10 rounded-2xl border-border pl-9"
+              placeholder="搜索邮箱地址"
             />
           </div>
         </div>
       }
     >
-      <div className="flex h-full min-h-0 flex-col">
-        <div className="grid min-h-0 flex-1 gap-3 p-3">
-          <section className="workspace-panel rounded-2xl border border-border shadow-[0_8px_30px_color-mix(in_oklab,var(--color-foreground)_6%,transparent)]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
-              <div className="text-sm text-muted-foreground">
-                已选择 <span className="font-semibold text-foreground">{selectedAddresses.length}</span> 项
+      <div className="flex h-full min-h-0 flex-col overflow-y-auto">
+        <div className="mx-auto grid w-full max-w-5xl gap-3 p-3 md:p-4">
+          {/* 标题 + 筛选 */}
+          <section className={`${panelClassName()} p-4`}>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-semibold tracking-tight text-foreground">我的邮箱</h1>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  共 <span className="font-semibold text-foreground">{total}</span> 个邮箱 · 点击地址查看收件
+                </p>
               </div>
-              {canManageMailboxes ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button variant="outline" size="sm" className="h-8 rounded-xl" onClick={() => void handleBatchToggleLogin(true)}>
-                    批量启用登录
-                  </Button>
-                  <Button variant="outline" size="sm" className="h-8 rounded-xl" onClick={() => void handleBatchToggleLogin(false)}>
-                    批量禁用登录
-                  </Button>
-                  <Button variant="outline" size="sm" className="h-8 rounded-xl" onClick={() => void handleBatchFavorite(true)}>
-                    批量收藏
-                  </Button>
-                  <Button variant="outline" size="sm" className="h-8 rounded-xl" onClick={() => setForwardDialogOpen(true)}>
-                    批量转发
-                  </Button>
-                </div>
-              ) : (
-                <div className="text-xs text-muted-foreground">访客模式为只读示例，管理操作已禁用</div>
-              )}
+              {canCreate ? (
+                <Button size="sm" className="rounded-xl" onClick={() => navigate("/create")}>
+                  <Sparkles className="h-4 w-4" />
+                  创建邮箱
+                </Button>
+              ) : null}
             </div>
-            <div className="overflow-hidden rounded-2xl">
-              <Table>
-                <TableHeader>
-                  {table.getHeaderGroups().map((headerGroup) => (
-                    <TableRow key={headerGroup.id}>
-                      {headerGroup.headers.map((header) => (
-                        <TableHead key={header.id}>
-                          {header.isPlaceholder
-                            ? null
-                            : flexRender(
-                                header.column.columnDef.header,
-                                header.getContext(),
-                              )}
-                        </TableHead>
-                      ))}
-                    </TableRow>
-                  ))}
-                </TableHeader>
-                <TableBody>
-                  {rows.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={canManageMailboxes ? 8 : 5} className="h-32 text-center text-sm text-muted-foreground">
-                        {mailboxesQuery.isLoading ? "邮箱加载中..." : "暂无邮箱数据"}
-                      </TableCell>
-                    </TableRow>
-                  ) : null}
-                  {table.getRowModel().rows.map((row) => (
-                    <TableRow
-                      key={row.id}
-                      className="cursor-pointer"
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl bg-secondary p-1">
+                {filterTabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => changeFilter(tab.key)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                      filter === tab.key ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {tab.icon}
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              {domains.length > 1 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDomainFilter("")
+                      setPage(1)
+                    }}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
+                      domainFilter === "" ? "border-primary/30 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-muted"
+                    }`}
+                  >
+                    所有域名
+                  </button>
+                  {domains.map((domain) => (
+                    <button
+                      key={domain}
+                      type="button"
                       onClick={() => {
-                        selectMailbox(row.original.address)
-                        navigate("/app")
+                        setDomainFilter(domain)
+                        setPage(1)
                       }}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                        domainFilter === domain ? "border-primary/30 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-muted"
+                      }`}
                     >
-                      {row.getVisibleCells().map((cell) => (
-                        <TableCell key={cell.id}>
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </TableCell>
-                      ))}
-                    </TableRow>
+                      <AtSign className="h-3 w-3" />
+                      {domain}
+                    </button>
                   ))}
-                </TableBody>
-              </Table>
+                </div>
+              ) : null}
             </div>
+          </section>
+
+          {/* 列表 */}
+          <section className={`${panelClassName()} overflow-visible`}>
+            <div className="flex items-center gap-3 border-b border-border px-4 py-2.5 text-xs text-muted-foreground">
+              {canManageMailboxes ? (
+                <input
+                  type="checkbox"
+                  className="size-4 rounded border-border accent-[var(--color-primary)]"
+                  checked={allPageSelected}
+                  onChange={toggleSelectAll}
+                  aria-label="选择当前页全部邮箱"
+                />
+              ) : null}
+              <span className="flex-1">邮箱地址</span>
+              <span className="hidden w-40 md:block">创建时间</span>
+              <span className="w-[132px] text-right">操作</span>
+            </div>
+
+            {rows.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
+                <div className="flex size-12 items-center justify-center rounded-2xl bg-primary/8 text-primary ring-1 ring-primary/15">
+                  <Inbox className="h-5 w-5" />
+                </div>
+                <div className="mt-3 text-sm font-medium text-foreground">
+                  {mailboxesQuery.isLoading ? "邮箱加载中..." : search.trim() || filter !== "all" || domainFilter ? "没有符合条件的邮箱" : "还没有邮箱"}
+                </div>
+                {!mailboxesQuery.isLoading && canCreate && !search.trim() && filter === "all" ? (
+                  <Button size="sm" className="mt-4 rounded-xl" onClick={() => navigate("/create")}>
+                    <Sparkles className="h-4 w-4" />
+                    创建第一个邮箱
+                  </Button>
+                ) : null}
+              </div>
+            ) : (
+              <ul className="divide-y divide-border/70">
+                {rows.map((mailbox) => {
+                  const [local, domain] = mailbox.address.split("@")
+                  const hue = identityHue(mailbox.address)
+                  const selected = selectedAddresses.includes(mailbox.address)
+                  const expiry = describeExpiry(mailbox.expiresAt)
+                  return (
+                    <li
+                      key={mailbox.id}
+                      className={`group relative flex items-center gap-3 px-4 py-3 transition ${
+                        selected ? "bg-primary/[0.05]" : "hover:bg-foreground/[0.025]"
+                      }`}
+                    >
+                      {canManageMailboxes ? (
+                        <input
+                          type="checkbox"
+                          className="size-4 shrink-0 rounded border-border accent-[var(--color-primary)]"
+                          checked={selected}
+                          onChange={() => toggleSelectOne(mailbox.address)}
+                          aria-label={`选择邮箱 ${mailbox.address}`}
+                        />
+                      ) : null}
+                      <span
+                        aria-hidden
+                        className="flex size-9 shrink-0 items-center justify-center rounded-xl text-xs font-semibold uppercase text-white"
+                        style={{ background: `linear-gradient(135deg, oklch(0.7 0.14 ${hue}), oklch(0.58 0.15 ${(hue + 30) % 360}))` }}
+                      >
+                        {local.slice(0, 2)}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() => openInbox(mailbox.address)}
+                          className="flex max-w-full items-center gap-1.5 text-left"
+                          title="查看这个邮箱的收件"
+                        >
+                          <span className="truncate font-mono text-[14px] font-medium text-foreground group-hover:text-primary">
+                            {local}
+                            <span className="text-muted-foreground">@{domain}</span>
+                          </span>
+                          {mailbox.isFavorite ? <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-500" /> : null}
+                        </button>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          {mailbox.isPinned ? (
+                            <StatusPill icon={<Pin />} tone="primary">置顶</StatusPill>
+                          ) : null}
+                          {mailbox.canLogin ? (
+                            <StatusPill icon={<LogIn />} tone="emerald">可单独登录</StatusPill>
+                          ) : null}
+                          {mailbox.forwardTo ? (
+                            <StatusPill icon={<Forward />} title={mailbox.forwardTo}>
+                              转发到 {mailbox.forwardTo}
+                            </StatusPill>
+                          ) : null}
+                          {expiry ? (
+                            <StatusPill icon={<Clock />} tone={expiry.urgent ? "rose" : "amber"}>
+                              {expiry.label}
+                            </StatusPill>
+                          ) : null}
+                          <span className="text-[11px] text-muted-foreground md:hidden">{formatCreated(mailbox.createdAt)}</span>
+                        </div>
+                      </div>
+                      <span className="hidden w-40 shrink-0 text-xs tabular-nums text-muted-foreground md:block">
+                        {formatCreated(mailbox.createdAt)}
+                      </span>
+                      <div className="flex w-[132px] shrink-0 items-center justify-end gap-0.5">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={() => void handleCopy(mailbox.address)}>
+                              {copiedAddress === mailbox.address ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom" sideOffset={6}>复制地址</TooltipContent>
+                        </Tooltip>
+                        {canShare ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="size-8 rounded-lg"
+                                onClick={() => {
+                                  setShareAddress(mailbox.address)
+                                  setShareOpen(true)
+                                }}
+                              >
+                                <Link2 className="h-4 w-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" sideOffset={6}>分享只读链接</TooltipContent>
+                          </Tooltip>
+                        ) : null}
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={() => openInbox(mailbox.address)}>
+                              <ArrowRight className="h-4 w-4" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom" sideOffset={6}>查看收件</TooltipContent>
+                        </Tooltip>
+                        {canManageMailboxes ? (
+                          <div className="relative" ref={menuFor === mailbox.address ? menuRef : undefined}>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-8 rounded-lg"
+                              onClick={() => setMenuFor((current) => (current === mailbox.address ? null : mailbox.address))}
+                              aria-label="更多操作"
+                            >
+                              <MoreHorizontal className="h-4 w-4" />
+                            </Button>
+                            {menuFor === mailbox.address ? (
+                              <div className="absolute right-0 top-9 z-30 w-44 overflow-hidden rounded-xl border border-border bg-popover p-1 text-sm text-popover-foreground shadow-[0_18px_40px_color-mix(in_oklab,var(--color-foreground)_14%,transparent)] animate-in fade-in-0 zoom-in-95 duration-100">
+                                {[
+                                  { label: mailbox.isFavorite ? "取消收藏" : "收藏", icon: <Star className="h-3.5 w-3.5" />, run: () => handleFavoriteMailbox(mailbox) },
+                                  { label: mailbox.isPinned ? "取消置顶" : "置顶", icon: <Pin className="h-3.5 w-3.5" />, run: () => handlePinMailbox(mailbox) },
+                                  { label: mailbox.canLogin ? "禁止单独登录" : "允许单独登录", icon: <LogIn className="h-3.5 w-3.5" />, run: () => handleToggleLogin(mailbox) },
+                                  { label: "修改登录密码", icon: <KeyRound className="h-3.5 w-3.5" />, run: () => handleOpenPasswordDialog(mailbox) },
+                                  { label: "重置登录密码", icon: <KeyRound className="h-3.5 w-3.5" />, run: () => handleResetPassword(mailbox) },
+                                ].map((item) => (
+                                  <button
+                                    key={item.label}
+                                    type="button"
+                                    onClick={() => {
+                                      setMenuFor(null)
+                                      void item.run()
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-muted"
+                                  >
+                                    {item.icon}
+                                    {item.label}
+                                  </button>
+                                ))}
+                                <div className="my-1 h-px bg-border" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMenuFor(null)
+                                    handleDeleteMailbox(mailbox)
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-destructive hover:bg-destructive/10"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  删除邮箱
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
 
             <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
               <span>
-                显示 {rows.length ? (page - 1) * PAGE_SIZE + 1 : 0}-{Math.min(page * PAGE_SIZE, total || rows.length)} / {Math.max(total, rows.length)}
+                第 {rows.length ? (page - 1) * PAGE_SIZE + 1 : 0}–{Math.min(page * PAGE_SIZE, total || rows.length)} 个，共 {Math.max(total, rows.length)} 个
               </span>
               <div className="flex items-center gap-2">
                 <Button
                   variant="outline"
-                  size="sm"
-                  className="h-8 rounded-xl"
+                  size="icon"
+                  className="size-8 rounded-lg"
                   disabled={page <= 1}
                   onClick={() => setPage((value) => Math.max(1, value - 1))}
                 >
                   <ArrowLeft className="h-4 w-4" />
                 </Button>
-                <span>
+                <span className="tabular-nums">
                   {page} / {totalPages}
                 </span>
                 <Button
                   variant="outline"
-                  size="sm"
-                  className="h-8 rounded-xl"
+                  size="icon"
+                  className="size-8 rounded-lg"
                   disabled={!hasMore && page >= totalPages}
                   onClick={() => setPage((value) => Math.min(totalPages, value + 1))}
                 >
@@ -618,14 +692,53 @@ export function MailboxesPage() {
               </div>
             </div>
           </section>
+          <div className="h-20" />
         </div>
+
+        {/* 批量操作条：选中邮箱后浮在底部 */}
+        {canManageMailboxes && selectedAddresses.length > 0 ? (
+          <div className="pointer-events-none fixed inset-x-0 bottom-24 z-40 flex justify-center px-3">
+            <div className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-2xl border border-border bg-popover/95 p-1.5 pl-3 text-sm shadow-[0_18px_50px_color-mix(in_oklab,var(--color-foreground)_18%,transparent)] backdrop-blur-xl animate-in fade-in-0 slide-in-from-bottom-3 duration-200">
+              <span className="shrink-0 pr-1 text-xs text-muted-foreground">
+                已选 <span className="font-semibold text-foreground">{selectedAddresses.length}</span> 个
+              </span>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => void handleBatchCopy()}>
+                <Copy className="h-3.5 w-3.5" />
+                复制
+              </Button>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => void handleBatchFavorite(true)}>
+                <Star className="h-3.5 w-3.5" />
+                收藏
+              </Button>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => void handleBatchToggleLogin(true)}>
+                <LogIn className="h-3.5 w-3.5" />
+                允许登录
+              </Button>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => void handleBatchToggleLogin(false)}>
+                禁止登录
+              </Button>
+              <Button variant="ghost" size="sm" className="h-8 shrink-0 rounded-lg" onClick={() => setForwardDialogOpen(true)}>
+                <Forward className="h-3.5 w-3.5" />
+                转发
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8 shrink-0 rounded-lg text-muted-foreground"
+                onClick={() => setSelectedAddresses([])}
+                aria-label="取消选择"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <Dialog open={passwordDialogOpen} onOpenChange={setPasswordDialogOpen}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
-              <DialogTitle>修改邮箱密码</DialogTitle>
-              <DialogDescription>
-                {passwordTarget?.address ?? "请选择邮箱"}
-              </DialogDescription>
+              <DialogTitle>修改邮箱登录密码</DialogTitle>
+              <DialogDescription>{passwordTarget?.address ?? "请选择邮箱"}</DialogDescription>
             </DialogHeader>
             <Input
               value={newPassword}
@@ -638,7 +751,7 @@ export function MailboxesPage() {
               <Button variant="outline" className="rounded-xl" onClick={() => setPasswordDialogOpen(false)}>
                 取消
               </Button>
-              <Button className="rounded-xl" onClick={() => void handleChangePassword()}>
+              <Button className="rounded-xl" onClick={() => void handleChangePassword()} disabled={!newPassword.trim()}>
                 保存密码
               </Button>
             </DialogFooter>
@@ -648,13 +761,15 @@ export function MailboxesPage() {
         <Dialog open={forwardDialogOpen} onOpenChange={setForwardDialogOpen}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
-              <DialogTitle>批量转发</DialogTitle>
-              <DialogDescription>留空即可批量清除转发地址。</DialogDescription>
+              <DialogTitle>批量设置转发</DialogTitle>
+              <DialogDescription>
+                对选中的 {selectedAddresses.length} 个邮箱生效。留空则清除转发。转发目标需先在 Email Routing 中验证。
+              </DialogDescription>
             </DialogHeader>
             <Input
               value={batchForwardAddress}
               onChange={(event) => setBatchForwardAddress(event.target.value)}
-              placeholder="Forward address"
+              placeholder="转发到的邮箱地址"
               className="h-10 rounded-xl"
             />
             <DialogFooter>
@@ -668,14 +783,12 @@ export function MailboxesPage() {
           </DialogContent>
         </Dialog>
 
+        <ShareMailboxDialog address={shareAddress} open={shareOpen} onOpenChange={setShareOpen} />
+
         <ConfirmDialog
           open={confirmState.open}
           onOpenChange={(open) =>
-            setConfirmState((current) => ({
-              ...current,
-              open,
-              action: open ? current.action : null,
-            }))
+            setConfirmState((current) => ({ ...current, open, action: open ? current.action : null }))
           }
           title={confirmState.title}
           description={confirmState.description}

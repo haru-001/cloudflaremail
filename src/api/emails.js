@@ -26,7 +26,7 @@ function parseSince(value) {
   return Number.isFinite(ms) && ms > 0 ? toSqlTime(ms) : '';
 }
 
-async function readMessageBody(db, r2, row) {
+export async function readMessageBody(db, r2, row) {
   let content = '';
   let html_content = '';
   try {
@@ -431,6 +431,41 @@ export async function handleEmailsApi(request, db, url, path, options) {
     } catch (e) {
       console.error('清空邮件失败:', e);
       return errorResponse('清空邮件失败', 500);
+    }
+  }
+
+  // 原始邮件头（只读取 R2 中 .eml 的前 64KB，不下载整封邮件）- 必须在通用邮件详情处理器之前
+  if (request.method === 'GET' && path.startsWith('/api/email/') && path.endsWith('/headers')) {
+    const id = path.split('/')[3];
+    if (isMock) {
+      return Response.json({ headers: [
+        { name: 'From', value: 'Demo <demo@example.com>' },
+        { name: 'To', value: 'guest@example.com' },
+        { name: 'Subject', value: '演示邮件' },
+        { name: 'Date', value: new Date().toUTCString() },
+      ] });
+    }
+    const row = await db.prepare('SELECT r2_object_key FROM messages WHERE id = ?').bind(id).first();
+    if (!row) return errorResponse('未找到邮件', 404);
+    if (!row.r2_object_key || !r2) return Response.json({ headers: [], raw: '' });
+    try {
+      const obj = await r2.get(row.r2_object_key, { range: { offset: 0, length: 65536 } });
+      if (!obj) return Response.json({ headers: [], raw: '' });
+      const text = new TextDecoder('utf-8', { fatal: false }).decode(await obj.arrayBuffer());
+      const end = text.search(/\r?\n\r?\n/);
+      const raw = end >= 0 ? text.slice(0, end) : text;
+      const headers = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (/^[ \t]/.test(line) && headers.length) {
+          headers[headers.length - 1].value += ' ' + line.trim();
+        } else {
+          const idx = line.indexOf(':');
+          if (idx > 0) headers.push({ name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() });
+        }
+      }
+      return Response.json({ headers, raw });
+    } catch (e) {
+      return errorResponse('读取邮件头失败', 500);
     }
   }
 

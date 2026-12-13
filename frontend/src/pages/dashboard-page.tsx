@@ -2,33 +2,41 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowRight,
   AtSign,
+  Bell,
+  BellOff,
   Check,
   Download,
   Eraser,
   Copy,
+  FileCode2,
+  Forward,
   Inbox,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
   Mail,
   MailOpen,
   MenuIcon,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Settings2,
+  Smartphone,
   Sparkles,
   Star,
   Trash2,
   X,
 } from "lucide-react"
 import type React from "react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { toast } from "sonner"
 
 import { AppShell } from "@/components/app-shell"
+import { ShareMailboxDialog } from "@/components/share-mailbox-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
@@ -63,6 +71,7 @@ import {
   deleteInboxEmail,
   deleteSentEmail,
   fetchInbox,
+  fetchEmailHeaders,
   fetchInboxDetail,
   fetchRecentInbox,
   fetchSent,
@@ -77,8 +86,10 @@ import {
   formatListTime,
   identityHue,
   identityInitials,
+  parseServerDate,
   splitIdentity,
 } from "@/lib/mail-format"
+import { useMailNotifications, useUnreadTitle } from "@/lib/notify"
 import { useAppState } from "@/lib/app-state"
 import { copyText } from "@/lib/utils"
 import { consumeDashboardTab, navigate, type MailTab } from "@/lib/navigation"
@@ -226,6 +237,9 @@ export function DashboardPage() {
     toggleFavorite,
     saveForward,
     copyMailbox,
+    domains,
+    generateMailbox,
+    createMailbox,
   } = useAppState()
   const [activeTab, setActiveTab] = useState<MailTab>(() => consumeDashboardTab() ?? "all")
   // 「全部收件」和「当前邮箱」都是收件视图，只有发件箱走发件逻辑
@@ -242,6 +256,13 @@ export function DashboardPage() {
   const [composeTo, setComposeTo] = useState("")
   const [composeSubject, setComposeSubject] = useState("")
   const [composeBody, setComposeBody] = useState("")
+  // 发件邮箱：默认当前邮箱；回复/转发时用这封邮件所在的邮箱
+  const [composeFrom, setComposeFrom] = useState("")
+  const [headersOpen, setHeadersOpen] = useState(false)
+  const [shareOpen, setShareOpen] = useState(false)
+  const [shareAddress, setShareAddress] = useState("")
+  // 网页邮件预览宽度：桌面 / 手机（390px）
+  const [previewWidth, setPreviewWidth] = useState<"full" | "mobile">("full")
   const [mailboxAction, setMailboxAction] = useState<
     null | "copy" | "favorite" | "forward"
   >(null)
@@ -268,17 +289,40 @@ export function DashboardPage() {
     queryKey: ["recent-inbox"],
     queryFn: () => fetchRecentInbox(mailboxes.map((mailbox) => mailbox.address)),
     enabled: !mailboxesLoading,
-    refetchInterval: activeTab === "all" ? 10_000 : false,
+    // 始终轮询：新邮件通知、标签页未读数和「最新验证码」都依赖它，不管当前在哪个视图
+    refetchInterval: 10_000,
   })
   const sentQuery = useQuery<MailMessage[]>({
     queryKey: ["sent", currentMailbox],
     queryFn: () => fetchSent(currentMailbox),
     enabled: currentMailbox.length > 0,
   })
+  // 「全部」视图的邮箱筛选（可多选，空 = 不筛选）
+  const [mailboxFilter, setMailboxFilter] = useState<string[]>([])
+  const mailboxFilterOptions = useMemo(() => {
+    const counts = new Map<string, { total: number; unread: number }>()
+    for (const message of recentQuery.data ?? []) {
+      if (!message.mailbox) continue
+      const entry = counts.get(message.mailbox) ?? { total: 0, unread: 0 }
+      entry.total += 1
+      if (!message.isRead) entry.unread += 1
+      counts.set(message.mailbox, entry)
+    }
+    return [...counts.entries()].map(([address, value]) => ({ address, ...value }))
+  }, [recentQuery.data])
+  const toggleMailboxFilter = (address: string) => {
+    setSelectedEmailId(null)
+    setMailboxFilter((current) =>
+      current.includes(address) ? current.filter((item) => item !== address) : [...current, address],
+    )
+  }
+
   const visibleMessages = useMemo(() => {
     const source =
       activeTab === "all"
-        ? recentQuery.data ?? []
+        ? (recentQuery.data ?? []).filter(
+            (message) => mailboxFilter.length === 0 || mailboxFilter.includes(message.mailbox ?? ""),
+          )
         : activeTab === "inbox"
           ? inboxQuery.data ?? []
           : sentQuery.data ?? []
@@ -292,7 +336,7 @@ export function DashboardPage() {
         .filter(Boolean)
         .some((value) => value?.toLowerCase().includes(keyword)),
     )
-  }, [activeTab, inboxQuery.data, recentQuery.data, search, sentQuery.data])
+  }, [activeTab, inboxQuery.data, mailboxFilter, recentQuery.data, search, sentQuery.data])
 
   const selectedEmail =
     visibleMessages.find((message) => message.id === selectedEmailId) ??
@@ -313,8 +357,7 @@ export function DashboardPage() {
     enabled: activeTab === "sent" && effectiveEmailId !== null && currentMailbox.length > 0,
   })
 
-  const detailLoading =
-    activeTab === "inbox" ? selectedInboxDetailQuery.isLoading : selectedSentDetailQuery.isLoading
+  const detailLoading = isInbox ? selectedInboxDetailQuery.isLoading : selectedSentDetailQuery.isLoading
   const listQuery = activeTab === "all" ? recentQuery : activeTab === "inbox" ? inboxQuery : sentQuery
   const inboxUnreadCount = useMemo(
     () => (inboxQuery.data ?? []).filter((message) => !message.isRead).length,
@@ -326,8 +369,11 @@ export function DashboardPage() {
   )
   const unreadCount = activeTab === "inbox" ? inboxUnreadCount : recentUnreadCount
 
-  // 新邮件到达时给出提示，并把新到的邮件标成「新」（仅在已加载过一次之后）
-  const liveInbox = activeTab === "all" ? recentQuery.data : activeTab === "inbox" ? inboxQuery.data : undefined
+  // 新邮件到达时给出提示和系统通知，并把新到的邮件标成「新」（仅在已加载过一次之后）
+  // 统一以「全部收件」为准：不管当前看的是哪个视图，任何邮箱来信都能提醒
+  const { state: notifyState, enable: enableNotify, disable: disableNotify, notify } = useMailNotifications()
+  useUnreadTitle(recentUnreadCount)
+  const liveInbox = recentQuery.data
   const [knownTopId, setKnownTopId] = useState<number | null>(null)
   const [freshIds, setFreshIds] = useState<number[]>([])
   const latestInboxId = liveInbox?.[0]?.id ?? null
@@ -337,6 +383,21 @@ export function DashboardPage() {
       const arrived = liveInbox.filter((message) => message.id > knownTopId)
       setFreshIds((current) => [...new Set([...current, ...arrived.map((message) => message.id)])])
       const latest = arrived[0]
+      if (latest) {
+        const sender = splitIdentity(latest.sender).name
+        notify(
+          arrived.length > 1 ? `收到 ${arrived.length} 封新邮件` : `新邮件 · ${sender}`,
+          latest.verificationCode
+            ? `验证码 ${latest.verificationCode} · ${latest.subject}`
+            : `${latest.subject}${latest.mailbox ? ` → ${latest.mailbox}` : ""}`,
+          `cfm-mail-${latest.id}`,
+          () => {
+            setActiveTab("all")
+            setMailboxFilter([])
+            setSelectedEmailId(latest.id)
+          },
+        )
+      }
       toast.message(arrived.length > 1 ? `收到 ${arrived.length} 封新邮件` : "收到新邮件", {
         description: latest
           ? `${splitIdentity(latest.sender).name} · ${latest.subject}${latest.mailbox ? ` → ${latest.mailbox}` : ""}`
@@ -378,14 +439,12 @@ export function DashboardPage() {
     if (activeTab === "all") return
     setSelectedEmailId(null)
     setDetailView(null)
-    setKnownTopId(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMailbox])
 
+  // 「全部」和「收件」都是收件视图，详情都走收件接口（原先「全部」视图只显示列表摘要）
   const selectedEmailDetail =
-    (activeTab === "inbox"
-      ? selectedInboxDetailQuery.data
-      : selectedSentDetailQuery.data) ?? selectedEmail
+    (isInbox ? selectedInboxDetailQuery.data : selectedSentDetailQuery.data) ?? selectedEmail
   const canShowHtml = Boolean(selectedEmailDetail?.htmlContent?.trim())
   const detailView = detailViewPreference ?? (canShowHtml ? "html" : "text")
   const emailSrcDoc = useMemo(
@@ -401,7 +460,6 @@ export function DashboardPage() {
     setActiveTab(tab)
     setSelectedEmailId(null)
     setDetailView(null)
-    setKnownTopId(null)
   }
 
   // 从聚合视图跳到某个邮箱的单独收件箱
@@ -569,11 +627,12 @@ export function DashboardPage() {
   )
 
   const composeToValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(composeTo.trim())
+  const composeSender = composeFrom || currentMailbox
   const canCompose =
-    Boolean(currentMailbox) && composeToValid && composeSubject.trim().length > 0 && !composeSending
+    Boolean(composeSender) && composeToValid && composeSubject.trim().length > 0 && !composeSending
 
   const handleCompose = async () => {
-    if (!currentMailbox) {
+    if (!composeSender) {
       toast.error("请先选择发件邮箱")
       return
     }
@@ -589,7 +648,7 @@ export function DashboardPage() {
     try {
       setComposeSending(true)
       await sendEmail({
-        from: currentMailbox,
+        from: composeSender,
         to: composeTo.trim(),
         subject: composeSubject.trim(),
         text: composeBody.trim(),
@@ -598,8 +657,10 @@ export function DashboardPage() {
       setComposeTo("")
       setComposeSubject("")
       setComposeBody("")
+      setComposeFrom("")
       toast.success("邮件已发送")
-      await queryClient.invalidateQueries({ queryKey: ["sent", currentMailbox] })
+      if (composeSender !== currentMailbox) selectMailbox(composeSender)
+      await queryClient.invalidateQueries({ queryKey: ["sent", composeSender] })
       changeTab("sent")
     } catch (error) {
       // 保留草稿，展示服务端返回的具体原因（如未授权发件、未配置 Resend）
@@ -610,8 +671,159 @@ export function DashboardPage() {
   }
 
   const handleOpenCompose = () => {
+    setComposeFrom(currentMailbox)
     setComposeOpen(true)
   }
+
+  const canSendMail = session?.role !== "mailbox" && session?.canSend !== false
+
+  // 回复 / 转发：自动带上收件人、主题和原文，发件邮箱用这封邮件所在的邮箱
+  const openReplyOrForward = (mode: "reply" | "forward") => {
+    if (!selectedEmailDetail) return
+    const subject = selectedEmailDetail.subject || ""
+    const original = (selectedEmailDetail.content || selectedEmailDetail.preview || "").trim()
+    // 只取绝对时间，去掉「· 2 分钟前」这类相对时间
+    const when = selectedEmailDetail.receivedAt ? formatDetailTime(selectedEmailDetail.receivedAt).split(" · ")[0] : ""
+    setComposeFrom(detailMailbox)
+    if (mode === "reply") {
+      setComposeTo(splitIdentity(selectedEmailDetail.sender).address || selectedEmailDetail.sender)
+      setComposeSubject(/^re:/i.test(subject) ? subject : `Re: ${subject}`)
+      setComposeBody(
+        `\n\n在 ${when}，${selectedEmailDetail.sender} 写道：\n${original
+          .split("\n")
+          .map((line) => `> ${line}`)
+          .join("\n")}`,
+      )
+    } else {
+      setComposeTo("")
+      setComposeSubject(/^(fwd?|转发):/i.test(subject) ? subject : `Fwd: ${subject}`)
+      setComposeBody(
+        [
+          "",
+          "",
+          "---------- 转发的邮件 ----------",
+          `发件人：${selectedEmailDetail.sender}`,
+          `日期：${when}`,
+          `主题：${subject}`,
+          `收件人：${detailMailbox}`,
+          "",
+          original,
+        ].join("\n"),
+      )
+    }
+    setComposeOpen(true)
+  }
+
+  const headersQuery = useQuery({
+    queryKey: ["email-headers", effectiveEmailId],
+    queryFn: () => fetchEmailHeaders(effectiveEmailId as number),
+    enabled: headersOpen && isInbox && effectiveEmailId !== null,
+  })
+
+  const openShare = (address: string) => {
+    if (!address) return
+    setShareAddress(address)
+    setShareOpen(true)
+  }
+
+  const toggleNotify = async () => {
+    if (notifyState === "on") {
+      disableNotify()
+      toast.success("已关闭新邮件通知")
+      return
+    }
+    const result = await enableNotify()
+    if (result === "on") toast.success("已开启：页面在后台时，新邮件会弹出系统通知")
+    else if (result === "denied") toast.error("浏览器已拒绝通知权限，请在地址栏左侧的网站设置里允许通知")
+    else if (result === "unsupported") toast.error("当前浏览器不支持系统通知")
+  }
+
+  // 最新验证码：10 分钟内最新一封带验证码的邮件，任何视图都显示在列表顶部
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const [dismissedCodeId, setDismissedCodeId] = useState<number | null>(null)
+  const latestCodeMessage = useMemo(() => {
+    const found = (recentQuery.data ?? []).find((message) => message.verificationCode)
+    if (!found) return null
+    const time = parseServerDate(found.receivedAt)?.getTime() ?? 0
+    return nowTick - time <= 10 * 60_000 ? found : null
+  }, [recentQuery.data, nowTick])
+  const latestCodeMinutes = latestCodeMessage
+    ? Math.max(0, Math.floor((nowTick - (parseServerDate(latestCodeMessage.receivedAt)?.getTime() ?? nowTick)) / 60_000))
+    : 0
+
+  // 顶部搜索框兼做快速创建：输入前缀后可直接创建 前缀@域名，或随机生成一个
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const [searchFocused, setSearchFocused] = useState(false)
+  const [quickIndex, setQuickIndex] = useState(0)
+  const [quickBusy, setQuickBusy] = useState(false)
+  const canQuickCreate = session?.role !== "mailbox" && session?.role !== "guest" && domains.length > 0
+  const quickActions = useMemo(() => {
+    const keyword = search.trim().toLowerCase()
+    if (!canQuickCreate || !keyword) return []
+    const actions: { key: string; kind: "search" | "create" | "random"; label: string; local?: string; domain?: string }[] = []
+    actions.push({ key: "search", kind: "search", label: keyword })
+    const [localPart, domainPart] = keyword.split("@")
+    if (/^[a-z0-9][a-z0-9._-]{0,31}$/.test(localPart)) {
+      const targets = domainPart ? domains.filter((domain) => domain.startsWith(domainPart)) : domains
+      for (const domain of targets.slice(0, 3)) {
+        actions.push({ key: `create-${domain}`, kind: "create", label: `${localPart}@${domain}`, local: localPart, domain })
+      }
+    }
+    actions.push({ key: "random", kind: "random", label: `随机生成 @${domains[0]}`, domain: domains[0] })
+    return actions
+  }, [canQuickCreate, domains, search])
+  const quickMenuOpen = searchFocused && quickActions.length > 0
+  // 有匹配的邮件时回车默认只搜索；没有匹配时回车默认创建
+  const defaultQuickIndex = visibleMessages.length > 0 ? 0 : Math.min(1, quickActions.length - 1)
+  const activeQuickIndex = quickIndex >= 0 && quickIndex < quickActions.length ? quickIndex : defaultQuickIndex
+
+  const runQuickAction = async (index: number) => {
+    const action = quickActions[index]
+    if (!action) return
+    if (action.kind === "search") {
+      searchInputRef.current?.blur()
+      return
+    }
+    try {
+      setQuickBusy(true)
+      const address =
+        action.kind === "create"
+          ? await createMailbox(action.local ?? "", action.domain)
+          : await generateMailbox(action.domain)
+      if (!address) throw new Error("创建失败")
+      setSearch("")
+      setQuickIndex(-1)
+      searchInputRef.current?.blur()
+      focusMailbox(address)
+      try {
+        await copyText(address)
+        toast.success(`已创建并复制 ${address}`)
+      } catch {
+        toast.success(`已创建 ${address}`)
+      }
+    } catch (error) {
+      toast.error(getErrorMessage(error, "创建失败，请换一个名称"))
+    } finally {
+      setQuickBusy(false)
+    }
+  }
+
+  // 按 / 聚焦搜索框（输入框内不触发）
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
+      event.preventDefault()
+      searchInputRef.current?.focus()
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [])
 
   const handleCopyMailbox = async () => {
     try {
@@ -670,16 +882,16 @@ export function DashboardPage() {
     }
 
     openConfirmDialog({
-      title: activeTab === "inbox" ? "删除当前邮件" : "删除发送记录",
+      title: isInbox ? "删除当前邮件" : "删除发送记录",
       description:
-        activeTab === "inbox"
+        isInbox
           ? "确认后会删除这封收件邮件。"
           : "确认后会删除这条发件记录。",
       confirmLabel: "确认删除",
       confirmVariant: "destructive",
       action: async () => {
         try {
-          if (activeTab === "inbox") {
+          if (isInbox) {
             await deleteInboxEmail(selectedEmailDetail.id)
           } else {
             await deleteSentEmail(selectedEmailDetail.id)
@@ -907,7 +1119,84 @@ export function DashboardPage() {
             </TabsTrigger>
           </TabsList>
         </Tabs>
+        {activeTab === "all" && mailboxFilterOptions.length > 1 ? (
+          <div className="-mx-3 mt-2.5 flex gap-1.5 overflow-x-auto px-3 pb-0.5 [scrollbar-width:none]">
+            <button
+              type="button"
+              onClick={() => {
+                setMailboxFilter([])
+                setSelectedEmailId(null)
+              }}
+              className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                mailboxFilter.length === 0
+                  ? "border-primary/30 bg-primary text-primary-foreground"
+                  : "border-border text-muted-foreground hover:bg-muted"
+              }`}
+            >
+              全部邮箱
+            </button>
+            {mailboxFilterOptions.map((option) => {
+              const active = mailboxFilter.includes(option.address)
+              const hue = identityHue(option.address)
+              return (
+                <button
+                  key={option.address}
+                  type="button"
+                  title={option.address}
+                  onClick={() => toggleMailboxFilter(option.address)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? "border-[oklch(0.62_0.14_var(--chip-hue)/0.5)] bg-[oklch(0.68_0.14_var(--chip-hue)/0.16)] text-foreground"
+                      : "border-border text-muted-foreground hover:bg-muted"
+                  }`}
+                  style={{ "--chip-hue": hue } as React.CSSProperties}
+                >
+                  <span className="size-1.5 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${hue})` }} />
+                  {option.address.split("@")[0]}
+                  <span className={option.unread > 0 ? "text-primary" : "opacity-60"}>
+                    {option.unread > 0 ? option.unread : option.total}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
       </div>
+
+      {latestCodeMessage && dismissedCodeId !== latestCodeMessage.id ? (
+        <div className="border-b border-border px-3 py-2">
+          <div className="group flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-gradient-to-r from-emerald-500/12 to-emerald-500/[0.03] py-1.5 pl-2 pr-1">
+            <button
+              type="button"
+              onClick={() => void copyCode(latestCodeMessage.verificationCode ?? "")}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              title="点击复制最新验证码"
+            >
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                {copiedCode === latestCodeMessage.verificationCode ? <Check className="h-3.5 w-3.5" /> : <KeyRound className="h-3.5 w-3.5" />}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-mono text-base font-semibold leading-5 tracking-[0.18em] text-emerald-700 dark:text-emerald-200">
+                  {copiedCode === latestCodeMessage.verificationCode ? "已复制" : latestCodeMessage.verificationCode}
+                </span>
+                <span className="block truncate text-[10px] leading-4 text-muted-foreground">
+                  {splitIdentity(latestCodeMessage.sender).name}
+                  {latestCodeMessage.mailbox ? ` → ${latestCodeMessage.mailbox.split("@")[0]}` : ""} ·{" "}
+                  {latestCodeMinutes === 0 ? "刚刚" : `${latestCodeMinutes} 分钟前`}
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedCodeId(latestCodeMessage.id)}
+              className="rounded-md p-1 text-muted-foreground opacity-60 transition hover:bg-muted hover:opacity-100"
+              aria-label="隐藏最新验证码"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="min-h-0 w-full min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
         {(activeTab === "all" ? !mailboxesLoading && mailboxes.length === 0 : !currentMailbox) ? (
@@ -1105,14 +1394,125 @@ export function DashboardPage() {
         </>
       }
       headerContent={
-        <div className="relative w-full md:max-w-[560px]">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="搜索邮件"
-            className="workspace-search h-10 rounded-2xl border-border pl-9"
-          />
+        <div className="flex w-full items-center gap-2 md:max-w-[620px]">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              ref={searchInputRef}
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value)
+                setQuickIndex(-1)
+              }}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  if (search) setSearch("")
+                  else event.currentTarget.blur()
+                  return
+                }
+                if (!quickMenuOpen) return
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault()
+                  const step = event.key === "ArrowDown" ? 1 : -1
+                  setQuickIndex((activeQuickIndex + step + quickActions.length) % quickActions.length)
+                } else if (event.key === "Enter") {
+                  event.preventDefault()
+                  void runQuickAction(activeQuickIndex)
+                }
+              }}
+              placeholder={canQuickCreate ? "搜索邮件，或输入名称快速创建邮箱" : "搜索邮件"}
+              className="workspace-search h-10 rounded-2xl border-border pl-9 pr-10"
+            />
+            <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded-md border border-border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground md:block">
+              /
+            </kbd>
+            {quickMenuOpen ? (
+              <div className="absolute inset-x-0 top-[calc(100%+6px)] z-[70] overflow-hidden rounded-2xl border border-border bg-popover p-1.5 text-popover-foreground shadow-[0_18px_40px_color-mix(in_oklab,var(--color-foreground)_14%,transparent)] animate-in fade-in-0 slide-in-from-top-1 duration-150">
+                {quickActions.map((action, index) => {
+                  const active = index === activeQuickIndex
+                  return (
+                    <button
+                      key={action.key}
+                      type="button"
+                      disabled={quickBusy}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => setQuickIndex(index)}
+                      onClick={() => void runQuickAction(index)}
+                      className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm transition ${
+                        active ? "bg-primary/10 text-foreground" : "text-foreground/85"
+                      }`}
+                    >
+                      <span
+                        className={`flex size-7 shrink-0 items-center justify-center rounded-lg ${
+                          action.kind === "search" ? "bg-muted text-muted-foreground" : "bg-primary/12 text-primary"
+                        }`}
+                      >
+                        {action.kind === "search" ? (
+                          <Search className="h-3.5 w-3.5" />
+                        ) : action.kind === "create" ? (
+                          <Plus className="h-3.5 w-3.5" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {action.kind === "search" ? (
+                          <>
+                            搜索「<span className="font-medium">{action.label}</span>」
+                            <span className="ml-1.5 text-xs text-muted-foreground">{visibleMessages.length} 封匹配</span>
+                          </>
+                        ) : action.kind === "create" ? (
+                          <>
+                            创建 <span className="font-mono font-medium">{action.label}</span>
+                          </>
+                        ) : (
+                          action.label
+                        )}
+                      </span>
+                      {active ? (
+                        quickBusy && action.kind !== "search" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                        ) : (
+                          <kbd className="rounded-md border border-border bg-muted px-1.5 font-mono text-[10px] text-muted-foreground">
+                            Enter
+                          </kbd>
+                        )
+                      ) : null}
+                    </button>
+                  )
+                })}
+                <div className="mt-1 border-t border-border px-3 pb-1 pt-2 text-[11px] text-muted-foreground">
+                  ↑↓ 选择 · Enter 执行 · 创建后自动复制地址
+                </div>
+              </div>
+            ) : null}
+          </div>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant={notifyState === "on" ? "secondary" : "outline"}
+                size="icon"
+                className="shrink-0 rounded-xl"
+                onClick={() => void toggleNotify()}
+                aria-label="新邮件通知"
+              >
+                {notifyState === "on" ? (
+                  <Bell className="h-4 w-4 text-primary" />
+                ) : (
+                  <BellOff className="h-4 w-4 text-muted-foreground" />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" sideOffset={8}>
+              {notifyState === "on"
+                ? "新邮件通知已开启（点击关闭）"
+                : notifyState === "denied"
+                  ? "浏览器已拒绝通知，请在网站设置里允许"
+                  : "开启新邮件系统通知"}
+            </TooltipContent>
+          </Tooltip>
         </div>
       }
     >
@@ -1222,7 +1622,7 @@ export function DashboardPage() {
 
                 <div className="flex items-center justify-between border-t border-border px-4 py-3">
                   <div className="min-w-0 truncate text-xs text-muted-foreground">
-                    发件人 <span className="font-medium text-foreground">{currentMailbox || "未选择邮箱"}</span>
+                    发件人 <span className="font-medium text-foreground">{composeSender || "未选择邮箱"}</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <Button
@@ -1304,7 +1704,37 @@ export function DashboardPage() {
                       <h2 className="min-w-0 flex-1 text-lg font-semibold leading-snug tracking-tight text-foreground md:text-xl">
                         {selectedEmailDetail.subject || "(无主题)"}
                       </h2>
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isInbox && canSendMail ? (
+                          <>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button variant="ghost" size="icon" className="rounded-xl" onClick={() => openReplyOrForward("reply")} aria-label="回复">
+                                  <Reply className="h-4 w-4" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent side="bottom" sideOffset={8}>回复</TooltipContent>
+                            </Tooltip>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button variant="ghost" size="icon" className="rounded-xl" onClick={() => openReplyOrForward("forward")} aria-label="转发">
+                                  <Forward className="h-4 w-4" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent side="bottom" sideOffset={8}>转发</TooltipContent>
+                            </Tooltip>
+                          </>
+                        ) : null}
+                        {isInbox ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button variant="ghost" size="icon" className="rounded-xl" onClick={() => setHeadersOpen(true)} aria-label="查看邮件头">
+                                <FileCode2 className="h-4 w-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" sideOffset={8}>查看邮件头</TooltipContent>
+                          </Tooltip>
+                        ) : null}
                         {isInbox ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -1348,6 +1778,24 @@ export function DashboardPage() {
                           {selectedEmailDetail.receivedAt ? formatDetailTime(selectedEmailDetail.receivedAt) : "--"}
                         </div>
                       </div>
+                      {canShowHtml && detailView === "html" ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant={previewWidth === "mobile" ? "secondary" : "ghost"}
+                              size="icon"
+                              className="size-8 shrink-0 rounded-lg"
+                              onClick={() => setPreviewWidth((value) => (value === "mobile" ? "full" : "mobile"))}
+                              aria-label="切换手机宽度预览"
+                            >
+                              <Smartphone className={`h-4 w-4 ${previewWidth === "mobile" ? "text-primary" : ""}`} />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom" sideOffset={8}>
+                            {previewWidth === "mobile" ? "恢复桌面宽度" : "按手机宽度预览"}
+                          </TooltipContent>
+                        </Tooltip>
+                      ) : null}
                       {canShowHtml ? (
                         <Tabs value={detailView} onValueChange={(value) => setDetailView(value as "text" | "html")}>
                           <TabsList className="h-8 rounded-lg bg-secondary">
@@ -1385,6 +1833,17 @@ export function DashboardPage() {
                           <Copy className="h-3.5 w-3.5" />
                           复制
                         </Button>
+                        {isInbox && detailMailbox && session?.role !== "mailbox" && session?.role !== "guest" ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 rounded-lg px-2 text-xs"
+                            onClick={() => openShare(detailMailbox)}
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
+                            分享
+                          </Button>
+                        ) : null}
                         {activeTab === "all" && detailMailbox ? (
                           <Button
                             variant="ghost"
@@ -1434,14 +1893,24 @@ export function DashboardPage() {
                       </div>
                     ) : null}
                     {detailView === "html" && canShowHtml ? (
-                      <iframe
-                        title={selectedEmailDetail.subject || "email-preview"}
-                        srcDoc={emailSrcDoc}
-                        // 不给 allow-scripts / allow-same-origin：邮件中的脚本无法执行，也无法以本站身份调用接口
-                        sandbox="allow-popups allow-popups-to-escape-sandbox"
-                        referrerPolicy="no-referrer"
-                        className="h-full min-h-0 w-full rounded-b-2xl bg-white"
-                      />
+                      <div
+                        className={`h-full min-h-0 ${
+                          previewWidth === "mobile" ? "flex justify-center overflow-hidden rounded-b-2xl bg-muted/60 p-3" : ""
+                        }`}
+                      >
+                        <iframe
+                          title={selectedEmailDetail.subject || "email-preview"}
+                          srcDoc={emailSrcDoc}
+                          // 不给 allow-scripts / allow-same-origin：邮件中的脚本无法执行，也无法以本站身份调用接口
+                          sandbox="allow-popups allow-popups-to-escape-sandbox"
+                          referrerPolicy="no-referrer"
+                          className={
+                            previewWidth === "mobile"
+                              ? "h-full w-[390px] max-w-full rounded-[28px] border-[6px] border-foreground/80 bg-white shadow-xl"
+                              : "h-full min-h-0 w-full rounded-b-2xl bg-white"
+                          }
+                        />
+                      </div>
                     ) : (
                       <ScrollArea className="h-full">
                         <div className="whitespace-pre-wrap break-words px-4 py-5 text-[14px] leading-7 text-foreground/85 md:px-6">
@@ -1474,7 +1943,7 @@ export function DashboardPage() {
                   ) : null}
                 </div>
                 <div className="flex items-center gap-2">
-                  {session?.role !== "mailbox" && session?.canSend !== false ? (
+                  {canSendMail ? (
                     <Button size="sm" className="rounded-xl" onClick={handleOpenCompose} disabled={!currentMailbox}>
                       <Plus className="h-4 w-4" />
                       写邮件
@@ -1569,6 +2038,24 @@ export function DashboardPage() {
               <ArrowRight className="h-4 w-4 text-muted-foreground transition group-hover:translate-x-0.5 group-hover:text-primary" />
             </button>
 
+            {session?.role !== "mailbox" && session?.role !== "guest" ? (
+              <section className="grid gap-2">
+                <div className="text-xs font-medium text-muted-foreground">只读分享</div>
+                <Button
+                  variant="outline"
+                  className="justify-start rounded-xl"
+                  disabled={!currentMailbox}
+                  onClick={() => {
+                    setMailboxDialogOpen(false)
+                    openShare(currentMailbox)
+                  }}
+                >
+                  <Link2 className="h-4 w-4" />
+                  生成分享链接（对方无需登录即可查看邮件）
+                </Button>
+              </section>
+            ) : null}
+
             <section className="grid gap-2">
               <div className="text-xs font-medium text-muted-foreground">自动转发</div>
               <div className="flex gap-2">
@@ -1604,6 +2091,59 @@ export function DashboardPage() {
           {listPane}
         </SheetContent>
       </Sheet>
+
+      <ShareMailboxDialog address={shareAddress} open={shareOpen} onOpenChange={setShareOpen} />
+
+      <Dialog open={headersOpen} onOpenChange={setHeadersOpen}>
+        <DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>邮件头</DialogTitle>
+            <DialogDescription className="truncate">{selectedEmailDetail?.subject || "(无主题)"}</DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-border">
+            {headersQuery.isLoading ? (
+              <div className="p-6 text-center text-sm text-muted-foreground">读取中...</div>
+            ) : headersQuery.isError ? (
+              <div className="p-6 text-center text-sm text-destructive">{getErrorMessage(headersQuery.error, "读取失败")}</div>
+            ) : (headersQuery.data?.headers.length ?? 0) === 0 ? (
+              <div className="p-6 text-center text-sm text-muted-foreground">这封邮件没有保存原始文件，无法查看邮件头。</div>
+            ) : (
+              <table className="w-full table-fixed text-left text-xs">
+                <tbody>
+                  {headersQuery.data?.headers.map((header, index) => {
+                    const important = /^(from|to|subject|date|reply-to|return-path|message-id|authentication-results)$/i.test(header.name)
+                    return (
+                      <tr key={`${header.name}-${index}`} className="border-b border-border/70 last:border-0 align-top">
+                        <td className={`w-40 px-3 py-1.5 font-mono ${important ? "font-semibold text-primary" : "text-muted-foreground"}`}>
+                          {header.name}
+                        </td>
+                        <td className="break-all px-3 py-1.5 font-mono text-foreground/85">{header.value}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+          {headersQuery.data?.raw ? (
+            <div className="flex justify-end">
+              <Button
+                variant="outline"
+                size="sm"
+                className="rounded-xl"
+                onClick={() => {
+                  void copyText(headersQuery.data?.raw ?? "")
+                    .then(() => toast.success("原始邮件头已复制"))
+                    .catch(() => toast.error("复制失败"))
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" />
+                复制原始邮件头
+              </Button>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       <ConfirmDialog
         open={confirmState.open}

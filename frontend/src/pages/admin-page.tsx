@@ -1,18 +1,27 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
+  KeyRound,
+  Loader2,
   Mailbox,
+  Minus,
   Plus,
+  Search,
+  Send,
   Shield,
+  ShieldCheck,
   Trash2,
   UserRound,
   Users,
+  X,
 } from "lucide-react"
+import type React from "react"
+import { toast } from "sonner"
 
 import { AppShell } from "@/components/app-shell"
-import { toast } from "sonner"
 import {
   assignUserMailbox,
   createUser,
@@ -24,8 +33,10 @@ import {
   updateUser,
 } from "@/lib/api"
 import { useAppState } from "@/lib/app-state"
-import { Badge } from "@/components/ui/badge"
+import { identityHue, parseServerDate } from "@/lib/mail-format"
+import { type UserRecord } from "@/lib/mock-mail"
 import { Button } from "@/components/ui/button"
+import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import {
   Dialog,
   DialogContent,
@@ -35,77 +46,114 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
 
 function panelClassName() {
-  return "workspace-panel rounded-xl border border-border text-card-foreground shadow-[0_8px_30px_color-mix(in_oklab,var(--color-foreground)_6%,transparent)]"
+  return "workspace-panel rounded-2xl border border-border text-card-foreground shadow-[0_8px_30px_color-mix(in_oklab,var(--color-foreground)_6%,transparent)]"
 }
 
 const PAGE_SIZE = 10
 
+function formatDate(value: string) {
+  const date = parseServerDate(value)
+  if (!date) return value || "--"
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function UserAvatar({ name, size = "md" }: { name: string; size?: "md" | "lg" }) {
+  const hue = identityHue(name || "-")
+  return (
+    <span
+      aria-hidden
+      className={`flex shrink-0 items-center justify-center rounded-xl font-semibold uppercase text-white ${
+        size === "lg" ? "size-12 text-base" : "size-9 text-xs"
+      }`}
+      style={{ background: `linear-gradient(135deg, oklch(0.7 0.14 ${hue}), oklch(0.56 0.15 ${(hue + 35) % 360}))` }}
+    >
+      {name.slice(0, 2)}
+    </span>
+  )
+}
+
+function StatCard({ icon, label, value, tone }: { icon: React.ReactNode; label: string; value: React.ReactNode; tone: string }) {
+  return (
+    <div className={`${panelClassName()} flex items-center gap-3 p-4`}>
+      <div className={`flex size-10 items-center justify-center rounded-xl ${tone}`}>{icon}</div>
+      <div>
+        <div className="text-[11px] text-muted-foreground">{label}</div>
+        <div className="text-xl font-semibold tabular-nums tracking-tight text-foreground">{value}</div>
+      </div>
+    </div>
+  )
+}
+
+/** 开关：发件权限等布尔设置 */
+function Switch({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: () => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={onChange}
+      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition disabled:opacity-50 ${
+        checked ? "bg-primary" : "bg-muted-foreground/25"
+      }`}
+    >
+      <span className={`inline-block size-5 rounded-full bg-white shadow transition ${checked ? "translate-x-[22px]" : "translate-x-0.5"}`} />
+    </button>
+  )
+}
+
 export function AdminPage() {
   const queryClient = useQueryClient()
   const { session, users, mailboxes } = useAppState()
-  const [pendingId, setPendingId] = useState<number | null>(null)
   const [page, setPage] = useState(1)
+  const [userKeyword, setUserKeyword] = useState("")
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
-  const [assignDialogOpen, setAssignDialogOpen] = useState(false)
   const [newUsername, setNewUsername] = useState("")
   const [newPassword, setNewPassword] = useState("")
   const [newRole, setNewRole] = useState<"admin" | "user">("user")
   const [newMailboxLimit, setNewMailboxLimit] = useState("10")
-  const [selectedAvailableAddresses, setSelectedAvailableAddresses] = useState<string[]>([])
-  const [selectedAssignedAddresses, setSelectedAssignedAddresses] = useState<string[]>([])
+  const [newCanSend, setNewCanSend] = useState(false)
+  const [limitDraft, setLimitDraft] = useState<string | null>(null)
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [passwordDraft, setPasswordDraft] = useState("")
+  const [mailboxKeyword, setMailboxKeyword] = useState("")
+  const [deleteTarget, setDeleteTarget] = useState<UserRecord | null>(null)
   const activeSenders = users.filter((user) => user.canSend).length
 
   const usersQuery = useQuery({
     queryKey: ["users-page", page],
     queryFn: () => fetchUsersPage({ page, size: PAGE_SIZE, sort: "desc" }),
   })
-  const selectedUser = usersQuery.data?.list.find((user) => user.id === selectedUserId) ?? null
+  const userRows = useMemo(() => usersQuery.data?.list ?? [], [usersQuery.data])
+  const filteredUsers = useMemo(() => {
+    const keyword = userKeyword.trim().toLowerCase()
+    return keyword ? userRows.filter((user) => user.username.toLowerCase().includes(keyword)) : userRows
+  }, [userKeyword, userRows])
+  // 默认选中第一个用户，右侧直接展示详情
+  const selectedUser = userRows.find((user) => user.id === selectedUserId) ?? filteredUsers[0] ?? null
   const userMailboxesQuery = useQuery({
-    queryKey: ["user-mailboxes", selectedUserId],
-    queryFn: () => fetchUserMailboxes(selectedUserId as number),
-    enabled: selectedUserId !== null,
+    queryKey: ["user-mailboxes", selectedUser?.id ?? null],
+    queryFn: () => fetchUserMailboxes(selectedUser?.id as number),
+    enabled: Boolean(selectedUser),
   })
 
-  const userRows = usersQuery.data?.list ?? []
   const total = usersQuery.data?.total ?? 0
   const hasMore = usersQuery.data?.hasMore ?? false
   const totalPages = Math.max(1, hasMore ? page + 1 : Math.ceil(Math.max(total, 1) / PAGE_SIZE))
-  const assignedAddresses = new Set((userMailboxesQuery.data ?? []).map((item) => item.address))
-  const assignableMailboxes = mailboxes.filter((mailbox) => !assignedAddresses.has(mailbox.address))
-
-  const handleToggleSend = async (id: number, current: boolean) => {
-    setPendingId(id)
-    try {
-      await updateUser(id, { can_send: !current })
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["users"] }),
-        queryClient.invalidateQueries({ queryKey: ["users-page"] }),
-      ])
-      toast.success(current ? "已关闭发件权限" : "已开启发件权限")
-    } catch (error) {
-      toast.error(getErrorMessage(error, "更新发件权限失败"))
-    } finally {
-      setPendingId(null)
-    }
-  }
+  const assigned = userMailboxesQuery.data ?? []
+  const assignedAddresses = new Set(assigned.map((item) => item.address))
+  const keyword = mailboxKeyword.trim().toLowerCase()
+  const assignable = mailboxes
+    .filter((mailbox) => !assignedAddresses.has(mailbox.address))
+    .filter((mailbox) => !keyword || mailbox.address.toLowerCase().includes(keyword))
+    .slice(0, 50)
+  const limit = selectedUser?.mailboxLimit ?? 10
+  const usage = selectedUser ? Math.min(100, Math.round(((assigned.length || selectedUser.mailboxCount) / Math.max(limit, 1)) * 100)) : 0
 
   const refreshAdminData = async () => {
     await Promise.all([
@@ -118,102 +166,139 @@ export function AdminPage() {
     ])
   }
 
-  const handleCreateUser = async () => {
-    if (!newUsername.trim() || !newPassword.trim()) {
+  const selectUser = (id: number) => {
+    setSelectedUserId(id)
+    setLimitDraft(null)
+    setMailboxKeyword("")
+  }
+
+  const handleToggleSend = async (user: UserRecord) => {
+    setBusy("send")
+    try {
+      await updateUser(user.id, { can_send: !user.canSend })
+      await refreshAdminData()
+      toast.success(user.canSend ? "已关闭发件权限" : "已开启发件权限")
+    } catch (error) {
+      toast.error(getErrorMessage(error, "更新发件权限失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleToggleRole = async (user: UserRecord) => {
+    setBusy("role")
+    try {
+      await updateUser(user.id, { role: user.role === "admin" ? "user" : "admin" })
+      await refreshAdminData()
+      toast.success(user.role === "admin" ? "已改为普通用户" : "已设为管理员")
+    } catch (error) {
+      toast.error(getErrorMessage(error, "更新角色失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleSaveLimit = async (user: UserRecord) => {
+    const value = Number(limitDraft)
+    if (!Number.isFinite(value) || value < 0) {
+      toast.error("请输入有效的数字")
       return
     }
-
+    setBusy("limit")
     try {
-      await createUser({
+      await updateUser(user.id, { mailboxLimit: Math.floor(value) })
+      setLimitDraft(null)
+      await refreshAdminData()
+      toast.success("邮箱上限已更新")
+    } catch (error) {
+      toast.error(getErrorMessage(error, "更新上限失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleSavePassword = async () => {
+    if (!selectedUser || !passwordDraft.trim()) return
+    setBusy("password")
+    try {
+      await updateUser(selectedUser.id, { password: passwordDraft.trim() })
+      setPasswordOpen(false)
+      setPasswordDraft("")
+      toast.success("密码已更新")
+    } catch (error) {
+      toast.error(getErrorMessage(error, "修改密码失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleCreateUser = async () => {
+    if (!newUsername.trim() || !newPassword.trim()) return
+    setBusy("create")
+    try {
+      const created = await createUser({
         username: newUsername.trim(),
         password: newPassword.trim(),
         role: newRole,
         mailboxLimit: Number(newMailboxLimit) || 0,
       })
+      if (newCanSend && created?.id) {
+        await updateUser(created.id, { can_send: true })
+      }
       setCreateOpen(false)
       setNewUsername("")
       setNewPassword("")
       setNewRole("user")
       setNewMailboxLimit("10")
+      setNewCanSend(false)
       await refreshAdminData()
+      if (created?.id) setSelectedUserId(created.id)
       toast.success("用户已创建")
     } catch (error) {
       toast.error(getErrorMessage(error, "创建用户失败"))
+    } finally {
+      setBusy(null)
     }
   }
 
-  const handleDeleteUser = async (id: number) => {
+  const handleDeleteUser = async () => {
+    if (!deleteTarget) return
     try {
-      await deleteUser(id)
-      if (selectedUserId === id) {
-        setSelectedUserId(null)
-      }
+      await deleteUser(deleteTarget.id)
+      if (selectedUserId === deleteTarget.id) setSelectedUserId(null)
       await refreshAdminData()
       toast.success("用户已删除")
+      setDeleteTarget(null)
     } catch (error) {
       toast.error(getErrorMessage(error, "删除用户失败"))
     }
   }
 
-  const resetAssignSelections = () => {
-    setSelectedAvailableAddresses([])
-    setSelectedAssignedAddresses([])
-  }
-
-  const toggleAddressSelection = (
-    address: string,
-    setSelected: (value: string[] | ((current: string[]) => string[])) => void,
-  ) => {
-    setSelected((current) =>
-      current.includes(address)
-        ? current.filter((item) => item !== address)
-        : [...current, address],
-    )
-  }
-
-  const handleOpenAssignDialog = (userId?: number) => {
-    if (typeof userId === "number") {
-      setSelectedUserId(userId)
-    }
-    resetAssignSelections()
-    setAssignDialogOpen(true)
-  }
-
-  const handleAssignMailbox = async () => {
-    if (!selectedUser || selectedAvailableAddresses.length === 0) {
-      return
-    }
-
+  const handleAssign = async (address: string) => {
+    if (!selectedUser) return
+    setBusy(`assign:${address}`)
     try {
-      await Promise.all(
-        selectedAvailableAddresses.map((address) =>
-          assignUserMailbox(selectedUser.username, address),
-        ),
-      )
-      setSelectedAvailableAddresses([])
+      await assignUserMailbox(selectedUser.username, address)
       await refreshAdminData()
-      toast.success("邮箱已分配")
+      toast.success(`已分配 ${address}`)
     } catch (error) {
       toast.error(getErrorMessage(error, "分配邮箱失败"))
+    } finally {
+      setBusy(null)
     }
   }
 
-  const handleUnassignMailbox = async () => {
-    if (!selectedUser || selectedAssignedAddresses.length === 0) {
-      return
-    }
-
+  const handleUnassign = async (address: string) => {
+    if (!selectedUser) return
+    setBusy(`unassign:${address}`)
     try {
-      await Promise.all(
-        selectedAssignedAddresses.map((address) =>
-          unassignUserMailbox(selectedUser.username, address),
-        ),
-      )
-      setSelectedAssignedAddresses([])
+      await unassignUserMailbox(selectedUser.username, address)
       await refreshAdminData()
-      toast.success("邮箱已取消分配")
+      toast.success(`已移除 ${address}`)
     } catch (error) {
       toast.error(getErrorMessage(error, "取消分配失败"))
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -222,366 +307,389 @@ export function AdminPage() {
       currentRoute="/admin"
       headerContent={
         <div className="flex w-full items-center justify-end">
-          <Button className="rounded-2xl" onClick={() => setCreateOpen(true)}>
+          <Button className="rounded-xl" onClick={() => setCreateOpen(true)}>
             <Plus className="h-4 w-4" />
             新建用户
           </Button>
         </div>
       }
     >
-      <div className="flex min-h-svh flex-col">
-        <div className="grid gap-3 p-3">
-          <section className="grid gap-3 md:grid-cols-4">
-            <div className={`${panelClassName()} p-3`}>
-              <div className="flex items-center gap-3">
-                <div className="flex size-8 items-center justify-center rounded-xl bg-primary/12 text-primary">
-                  <Shield className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">当前身份</div>
-                  <div className="text-sm font-semibold text-foreground">
-                    {session?.role === "admin" ? "管理员" : "访客"}
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className={`${panelClassName()} p-3`}>
-              <div className="flex items-center gap-3">
-                <div className="flex size-8 items-center justify-center rounded-xl bg-secondary text-secondary-foreground">
-                  <Users className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">用户总数</div>
-                  <div className="text-sm font-semibold text-foreground">
-                    {users.length}
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className={`${panelClassName()} p-3`}>
-              <div className="flex items-center gap-3">
-                <div className="flex size-8 items-center justify-center rounded-xl bg-secondary text-secondary-foreground">
-                  <UserRound className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">可发件</div>
-                  <div className="text-sm font-semibold text-foreground">
-                    {activeSenders}
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className={`${panelClassName()} p-3`}>
-              <div className="flex items-center gap-3">
-                <div className="flex size-8 items-center justify-center rounded-xl bg-secondary text-secondary-foreground">
-                  <Mailbox className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">邮箱库存</div>
-                  <div className="text-sm font-semibold text-foreground">
-                    {mailboxes.length}
-                  </div>
-                </div>
-              </div>
-            </div>
+      <div className="flex h-full min-h-0 flex-col overflow-y-auto">
+        <div className="mx-auto grid w-full max-w-6xl gap-3 p-3 md:p-4">
+          <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <StatCard
+              icon={<Shield className="h-5 w-5" />}
+              label="当前身份"
+              value={<span className="text-base">{session?.role === "admin" ? "管理员" : "访客"}</span>}
+              tone="bg-primary/12 text-primary"
+            />
+            <StatCard icon={<Users className="h-5 w-5" />} label="用户" value={total || users.length} tone="bg-sky-500/12 text-sky-600 dark:text-sky-300" />
+            <StatCard icon={<Send className="h-5 w-5" />} label="可发件用户" value={activeSenders} tone="bg-emerald-500/12 text-emerald-600 dark:text-emerald-300" />
+            <StatCard icon={<Mailbox className="h-5 w-5" />} label="邮箱" value={mailboxes.length} tone="bg-amber-500/12 text-amber-600 dark:text-amber-300" />
           </section>
 
-          <div className="grid gap-3">
-            <section className={`${panelClassName()} overflow-hidden`}>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>用户</TableHead>
-                    <TableHead>角色</TableHead>
-                    <TableHead>邮箱数</TableHead>
-                    <TableHead>创建时间</TableHead>
-                    <TableHead>发件权限</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {userRows.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={5} className="h-32 text-center text-sm text-muted-foreground">
-                        {usersQuery.isLoading ? "用户加载中..." : "暂无用户数据"}
-                      </TableCell>
-                    </TableRow>
-                  ) : null}
-                  {userRows.map((user) => (
-                    <TableRow
-                      key={user.id}
-                      className="cursor-pointer"
-                      onClick={() => handleOpenAssignDialog(user.id)}
-                    >
-                      <TableCell>
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-foreground">
-                            {user.username}
+          <section className="grid min-h-[520px] gap-3 lg:grid-cols-[320px_minmax(0,1fr)]">
+            {/* 用户列表 */}
+            <div className={`${panelClassName()} flex min-h-0 flex-col overflow-hidden`}>
+              <div className="border-b border-border p-3">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={userKeyword}
+                    onChange={(event) => setUserKeyword(event.target.value)}
+                    placeholder="筛选本页用户"
+                    className="h-9 rounded-xl pl-9"
+                  />
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                {filteredUsers.length === 0 ? (
+                  <div className="px-3 py-10 text-center text-sm text-muted-foreground">
+                    {usersQuery.isLoading ? "用户加载中..." : "暂无用户"}
+                  </div>
+                ) : (
+                  filteredUsers.map((user) => {
+                    const active = selectedUser?.id === user.id
+                    return (
+                      <button
+                        key={user.id}
+                        type="button"
+                        onClick={() => selectUser(user.id)}
+                        className={`relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                          active ? "bg-primary/10 ring-1 ring-primary/20" : "hover:bg-foreground/[0.04]"
+                        }`}
+                      >
+                        {active ? <span className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-full bg-primary" /> : null}
+                        <UserAvatar name={user.username} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-foreground">{user.username}</span>
+                            {user.role === "admin" ? (
+                              <span className="rounded bg-primary/12 px-1 text-[10px] font-medium text-primary">管理员</span>
+                            ) : null}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+                            <span>
+                              {user.mailboxCount}/{user.mailboxLimit ?? 10} 个邮箱
+                            </span>
+                            {user.canSend ? (
+                              <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
+                                <Send className="h-3 w-3" />
+                                可发件
+                              </span>
+                            ) : null}
                           </div>
                         </div>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="secondary" className="rounded-full">
-                          {user.role}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>{user.mailboxCount}</TableCell>
-                      <TableCell>
-                        <div className="max-w-[180px] truncate text-xs text-muted-foreground">
-                          {user.createdAt}
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            variant={user.canSend ? "default" : "outline"}
-                            size="sm"
-                            className="h-8 rounded-xl"
-                            disabled={pendingId === user.id}
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              void handleToggleSend(user.id, user.canSend)
-                            }}
-                          >
-                            {user.canSend ? "可发件" : "只收件"}
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-8 rounded-xl text-destructive hover:text-destructive"
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              void handleDeleteUser(user.id)
-                            }}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-
-              <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
-                <span>
-                  显示 {userRows.length ? (page - 1) * PAGE_SIZE + 1 : 0}-{Math.min(page * PAGE_SIZE, total || userRows.length)} / {Math.max(total, userRows.length)}
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+              <div className="flex items-center justify-between border-t border-border px-3 py-2.5 text-xs text-muted-foreground">
+                <span className="tabular-nums">
+                  {page} / {totalPages} 页 · 共 {Math.max(total, userRows.length)} 人
                 </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 rounded-xl"
-                    disabled={page <= 1}
-                    onClick={() => setPage((value) => Math.max(1, value - 1))}
-                  >
-                    <ArrowLeft className="h-4 w-4" />
+                <div className="flex items-center gap-1">
+                  <Button variant="outline" size="icon" className="size-7 rounded-lg" disabled={page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>
+                    <ArrowLeft className="h-3.5 w-3.5" />
                   </Button>
-                  <span>
-                    {page} / {totalPages}
-                  </span>
                   <Button
                     variant="outline"
-                    size="sm"
-                    className="h-8 rounded-xl"
+                    size="icon"
+                    className="size-7 rounded-lg"
                     disabled={!hasMore && page >= totalPages}
                     onClick={() => setPage((value) => Math.min(totalPages, value + 1))}
                   >
-                    <ArrowRight className="h-4 w-4" />
+                    <ArrowRight className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               </div>
-            </section>
-          </div>
+            </div>
+
+            {/* 用户详情 */}
+            <div className={`${panelClassName()} flex min-h-0 flex-col overflow-hidden`}>
+              {!selectedUser ? (
+                <div className="flex flex-1 flex-col items-center justify-center p-10 text-center">
+                  <div className="flex size-14 items-center justify-center rounded-2xl bg-primary/8 text-primary ring-1 ring-primary/15">
+                    <UserRound className="h-6 w-6" />
+                  </div>
+                  <div className="mt-4 text-sm font-medium text-foreground">还没有用户</div>
+                  <p className="mt-1 text-xs text-muted-foreground">新建用户后，可以在这里分配邮箱和设置权限。</p>
+                  <Button size="sm" className="mt-4 rounded-xl" onClick={() => setCreateOpen(true)}>
+                    <Plus className="h-4 w-4" />
+                    新建用户
+                  </Button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-4 border-b border-border p-4 md:p-5">
+                    <UserAvatar name={selectedUser.username} size="lg" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <h2 className="truncate text-lg font-semibold tracking-tight text-foreground">{selectedUser.username}</h2>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                            selectedUser.role === "admin" ? "bg-primary/12 text-primary" : "bg-muted text-muted-foreground"
+                          }`}
+                        >
+                          {selectedUser.role === "admin" ? "管理员" : "普通用户"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-muted-foreground">创建于 {formatDate(selectedUser.createdAt)} · ID {selectedUser.id}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" className="rounded-xl" onClick={() => setPasswordOpen(true)}>
+                        <KeyRound className="h-3.5 w-3.5" />
+                        改密码
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="rounded-xl text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        onClick={() => setDeleteTarget(selectedUser)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        删除
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="grid min-h-0 flex-1 gap-0 overflow-y-auto md:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+                    {/* 权限与配额 */}
+                    <div className="grid content-start gap-3 border-b border-border p-4 md:border-b-0 md:border-r md:p-5">
+                      <div className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">权限与配额</div>
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
+                        <div>
+                          <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                            <Send className="h-3.5 w-3.5 text-emerald-600" />
+                            发件权限
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-muted-foreground">关闭后只能收信，界面不显示写邮件</div>
+                        </div>
+                        <Switch checked={selectedUser.canSend} disabled={busy === "send"} onChange={() => void handleToggleSend(selectedUser)} />
+                      </div>
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
+                        <div>
+                          <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                            <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                            管理员
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-muted-foreground">可以查看和管理所有邮箱</div>
+                        </div>
+                        <Switch checked={selectedUser.role === "admin"} disabled={busy === "role"} onChange={() => void handleToggleRole(selectedUser)} />
+                      </div>
+                      <div className="rounded-xl border border-border p-3">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                            <Mailbox className="h-3.5 w-3.5 text-amber-600" />
+                            邮箱上限
+                          </div>
+                          <span className="text-xs tabular-nums text-muted-foreground">
+                            已用 {assigned.length || selectedUser.mailboxCount} / {limit}
+                          </span>
+                        </div>
+                        <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={`h-full rounded-full transition-all ${usage >= 90 ? "bg-rose-500" : usage >= 70 ? "bg-amber-500" : "bg-primary"}`}
+                            style={{ width: `${usage}%` }}
+                          />
+                        </div>
+                        <div className="mt-3 flex items-center gap-2">
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            className="size-8 rounded-lg"
+                            onClick={() => setLimitDraft(String(Math.max(0, Number(limitDraft ?? limit) - 5)))}
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </Button>
+                          <Input
+                            value={limitDraft ?? String(limit)}
+                            onChange={(event) => setLimitDraft(event.target.value.replace(/[^\d]/g, ""))}
+                            className="h-8 w-20 rounded-lg text-center tabular-nums"
+                          />
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            className="size-8 rounded-lg"
+                            onClick={() => setLimitDraft(String(Number(limitDraft ?? limit) + 5))}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </Button>
+                          {limitDraft !== null && Number(limitDraft) !== limit ? (
+                            <Button size="sm" className="h-8 rounded-lg" disabled={busy === "limit"} onClick={() => void handleSaveLimit(selectedUser)}>
+                              {busy === "limit" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                              保存
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 邮箱分配 */}
+                    <div className="grid min-h-0 content-start gap-3 p-4 md:p-5">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">已分配邮箱</div>
+                        <span className="text-xs text-muted-foreground">{assigned.length} 个</span>
+                      </div>
+                      <div className="flex max-h-[200px] flex-wrap content-start gap-1.5 overflow-y-auto">
+                        {userMailboxesQuery.isLoading ? (
+                          <span className="text-xs text-muted-foreground">加载中...</span>
+                        ) : assigned.length === 0 ? (
+                          <span className="rounded-xl border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+                            还没有分配邮箱，从下方列表添加
+                          </span>
+                        ) : (
+                          assigned.map((mailbox) => (
+                            <span
+                              key={mailbox.id}
+                              className="group inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-secondary/60 py-1 pl-2 pr-1 font-mono text-xs text-foreground"
+                            >
+                              <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${identityHue(mailbox.address)})` }} />
+                              <span className="truncate">{mailbox.address}</span>
+                              <button
+                                type="button"
+                                disabled={busy === `unassign:${mailbox.address}`}
+                                onClick={() => void handleUnassign(mailbox.address)}
+                                className="rounded p-0.5 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
+                                aria-label={`移除 ${mailbox.address}`}
+                              >
+                                {busy === `unassign:${mailbox.address}` ? <Loader2 className="h-3 w-3 animate-spin" /> : <X className="h-3 w-3" />}
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="mt-2 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">添加邮箱</div>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          value={mailboxKeyword}
+                          onChange={(event) => setMailboxKeyword(event.target.value)}
+                          placeholder="搜索邮箱地址"
+                          className="h-9 rounded-xl pl-9"
+                        />
+                      </div>
+                      <div className="max-h-[240px] overflow-y-auto rounded-xl border border-border">
+                        {assignable.length === 0 ? (
+                          <div className="px-3 py-6 text-center text-xs text-muted-foreground">没有可添加的邮箱</div>
+                        ) : (
+                          assignable.map((mailbox) => (
+                            <div key={mailbox.id} className="flex items-center gap-2 border-b border-border/60 px-3 py-1.5 last:border-0">
+                              <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: `oklch(0.66 0.15 ${identityHue(mailbox.address)})` }} />
+                              <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{mailbox.address}</span>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 rounded-lg px-2 text-xs"
+                                disabled={busy === `assign:${mailbox.address}`}
+                                onClick={() => void handleAssign(mailbox.address)}
+                              >
+                                {busy === `assign:${mailbox.address}` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
+                                分配
+                              </Button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </section>
+          <div className="h-20" />
         </div>
 
         <Dialog open={createOpen} onOpenChange={setCreateOpen}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>新建用户</DialogTitle>
-              <DialogDescription>直接接入原项目的 `/api/users` 创建接口。</DialogDescription>
+              <DialogDescription>用户登录后只能看到分配给自己或自己创建的邮箱。</DialogDescription>
             </DialogHeader>
             <div className="grid gap-3">
-              <Input
-                value={newUsername}
-                onChange={(event) => setNewUsername(event.target.value)}
-                placeholder="用户名"
-                className="h-10 rounded-xl"
-              />
-              <Input
-                value={newPassword}
-                onChange={(event) => setNewPassword(event.target.value)}
-                placeholder="密码"
-                type="password"
-                className="h-10 rounded-xl"
-              />
-              <Select value={newRole} onValueChange={(value) => setNewRole(value as "admin" | "user")}>
-                <SelectTrigger className="h-10 rounded-xl">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="user">普通用户</SelectItem>
-                  <SelectItem value="admin">管理员</SelectItem>
-                </SelectContent>
-              </Select>
-              <Input
-                value={newMailboxLimit}
-                onChange={(event) => setNewMailboxLimit(event.target.value)}
-                placeholder="邮箱上限"
-                type="number"
-                className="h-10 rounded-xl"
-              />
+              <div className="grid gap-1.5">
+                <div className="text-xs font-medium text-muted-foreground">用户名</div>
+                <Input value={newUsername} onChange={(event) => setNewUsername(event.target.value)} placeholder="例如 alice" className="h-10 rounded-xl" />
+              </div>
+              <div className="grid gap-1.5">
+                <div className="text-xs font-medium text-muted-foreground">密码</div>
+                <Input value={newPassword} onChange={(event) => setNewPassword(event.target.value)} placeholder="至少 6 位" type="password" className="h-10 rounded-xl" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="grid gap-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">角色</div>
+                  <div className="inline-flex rounded-xl bg-secondary p-1">
+                    {(["user", "admin"] as const).map((role) => (
+                      <button
+                        key={role}
+                        type="button"
+                        onClick={() => setNewRole(role)}
+                        className={`flex-1 rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                          newRole === role ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
+                        }`}
+                      >
+                        {role === "user" ? "普通用户" : "管理员"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid gap-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">邮箱上限</div>
+                  <Input
+                    value={newMailboxLimit}
+                    onChange={(event) => setNewMailboxLimit(event.target.value.replace(/[^\d]/g, ""))}
+                    className="h-10 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between rounded-xl border border-border px-3 py-2.5">
+                <span className="text-sm text-foreground">允许发件</span>
+                <Switch checked={newCanSend} onChange={() => setNewCanSend((value) => !value)} />
+              </div>
             </div>
             <DialogFooter>
               <Button variant="outline" className="rounded-xl" onClick={() => setCreateOpen(false)}>
                 取消
               </Button>
-              <Button className="rounded-xl" onClick={() => void handleCreateUser()}>
+              <Button className="rounded-xl" disabled={!newUsername.trim() || !newPassword.trim() || busy === "create"} onClick={() => void handleCreateUser()}>
+                {busy === "create" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
                 创建
               </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
 
-        <Dialog
-          open={assignDialogOpen}
-          onOpenChange={(open) => {
-            setAssignDialogOpen(open)
-            if (!open) {
-              resetAssignSelections()
-            }
-          }}
-        >
-          <DialogContent className="sm:max-w-4xl">
+        <Dialog open={passwordOpen} onOpenChange={setPasswordOpen}>
+          <DialogContent className="sm:max-w-sm">
             <DialogHeader>
-              <DialogTitle>管理邮箱分配</DialogTitle>
-              <DialogDescription>
-                {selectedUser ? `为 ${selectedUser.username} 分配或移除邮箱。` : "请先选择用户。"}
-              </DialogDescription>
+              <DialogTitle>修改密码</DialogTitle>
+              <DialogDescription>{selectedUser?.username}</DialogDescription>
             </DialogHeader>
-            <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
-              <div className="rounded-xl border border-border bg-muted/35">
-                <div className="border-b border-border px-3 py-2 text-sm font-medium text-foreground">
-                  未分配邮箱 ({assignableMailboxes.length})
-                </div>
-                <div className="max-h-[320px] space-y-1 overflow-y-auto p-2">
-                  {assignableMailboxes.length === 0 ? (
-                    <div className="rounded-lg px-3 py-8 text-center text-sm text-muted-foreground">
-                      当前没有可分配邮箱。
-                    </div>
-                  ) : (
-                    assignableMailboxes.map((mailbox) => {
-                      const active = selectedAvailableAddresses.includes(mailbox.address)
-                      return (
-                        <button
-                          key={mailbox.id}
-                          type="button"
-                          onClick={() =>
-                            toggleAddressSelection(
-                              mailbox.address,
-                              setSelectedAvailableAddresses,
-                            )
-                          }
-                          className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition ${
-                            active
-                              ? "bg-primary text-primary-foreground"
-                              : "bg-card text-card-foreground hover:bg-accent hover:text-accent-foreground"
-                          }`}
-                        >
-                          <span className="truncate">{mailbox.address}</span>
-                          {mailbox.isFavorite ? (
-                            <Badge variant="secondary" className="rounded-full">
-                              收藏
-                            </Badge>
-                          ) : null}
-                        </button>
-                      )
-                    })
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-row items-center justify-center gap-2 md:flex-col">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  className="rounded-xl"
-                  disabled={!selectedUser || selectedAvailableAddresses.length === 0}
-                  onClick={() => void handleAssignMailbox()}
-                >
-                  <ArrowRight className="h-4 w-4" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  className="rounded-xl"
-                  disabled={!selectedUser || selectedAssignedAddresses.length === 0}
-                  onClick={() => void handleUnassignMailbox()}
-                >
-                  <ArrowLeft className="h-4 w-4" />
-                </Button>
-              </div>
-
-              <div className="rounded-xl border border-border bg-muted/35">
-                <div className="border-b border-border px-3 py-2 text-sm font-medium text-foreground">
-                  已分配邮箱 ({userMailboxesQuery.data?.length ?? 0})
-                </div>
-                <div className="max-h-[320px] space-y-1 overflow-y-auto p-2">
-                  {(userMailboxesQuery.data?.length ?? 0) === 0 ? (
-                    <div className="rounded-lg px-3 py-8 text-center text-sm text-muted-foreground">
-                      当前用户还没有分配邮箱。
-                    </div>
-                  ) : (
-                    userMailboxesQuery.data?.map((mailbox) => {
-                      const active = selectedAssignedAddresses.includes(mailbox.address)
-                      return (
-                        <button
-                          key={mailbox.id}
-                          type="button"
-                          onClick={() =>
-                            toggleAddressSelection(
-                              mailbox.address,
-                              setSelectedAssignedAddresses,
-                            )
-                          }
-                          className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition ${
-                            active
-                              ? "bg-primary text-primary-foreground"
-                              : "bg-card text-card-foreground hover:bg-accent hover:text-accent-foreground"
-                          }`}
-                        >
-                          <span className="truncate">{mailbox.address}</span>
-                          <div className="flex items-center gap-2">
-                            {mailbox.isPinned ? (
-                              <Badge variant="secondary" className="rounded-full">
-                                置顶
-                              </Badge>
-                            ) : null}
-                            {mailbox.isFavorite ? (
-                              <Badge variant="secondary" className="rounded-full">
-                                收藏
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </button>
-                      )
-                    })
-                  )}
-                </div>
-              </div>
-            </div>
+            <Input value={passwordDraft} onChange={(event) => setPasswordDraft(event.target.value)} placeholder="新密码" type="password" className="h-10 rounded-xl" />
             <DialogFooter>
-              <Button
-                variant="outline"
-                className="rounded-xl"
-                onClick={() => setAssignDialogOpen(false)}
-              >
-                完成
+              <Button variant="outline" className="rounded-xl" onClick={() => setPasswordOpen(false)}>
+                取消
+              </Button>
+              <Button className="rounded-xl" disabled={!passwordDraft.trim() || busy === "password"} onClick={() => void handleSavePassword()}>
+                保存
               </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
+
+        <ConfirmDialog
+          open={deleteTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null)
+          }}
+          title="删除用户"
+          description={`确认删除 ${deleteTarget?.username ?? ""}？用户的邮箱分配关系会一并移除，邮箱本身和邮件不会删除。`}
+          confirmLabel="确认删除"
+          confirmVariant="destructive"
+          onConfirm={handleDeleteUser}
+        />
       </div>
     </AppShell>
   )

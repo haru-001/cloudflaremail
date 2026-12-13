@@ -9,7 +9,9 @@
 export class AssetManager {
   constructor() {
     this.entryPath = '/index.html';
-    this.spaRoutes = new Set(['/', '/index.html', '/login', '/app', '/mailboxes', '/admin']);
+    this.spaRoutes = new Set(['/', '/index.html', '/login', '/app', '/create', '/mailboxes', '/admin']);
+    // 带参数的前端路由（如分享页 /share/<token>）
+    this.spaPrefixes = ['/share/'];
     this.staticPrefixes = ['/assets/'];
     this.staticFiles = new Set([
       '/logo.svg',
@@ -43,7 +45,8 @@ export class AssetManager {
   }
 
   isSpaRoutePath(pathname) {
-    return this.spaRoutes.has(this.normalizePathname(pathname));
+    const normalized = this.normalizePathname(pathname);
+    return this.spaRoutes.has(normalized) || this.spaPrefixes.some((prefix) => normalized.startsWith(prefix));
   }
 
   async handleAssetRequest(request, env, mailDomains) {

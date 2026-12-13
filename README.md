@@ -10,7 +10,10 @@
 | 类别 | 功能 |
 |------|------|
 | 📥 收件 | 「全部」视图汇总名下所有邮箱的新邮件（每封带彩色收件邮箱标签）· 单邮箱视图 · 每 10 秒自动收信 · 新邮件高亮和提示 · HTML（沙箱隔离）/纯文本切换 · 下载原始 .eml |
-| 🔑 验证码 | 自动识别验证码 · **列表里点验证码直接复制**，不用打开邮件 · 详情页大号验证码卡片 |
+| 🔑 验证码 | 自动识别验证码 · **列表里点验证码直接复制**，不用打开邮件 · 列表顶部「最新验证码」条（10 分钟内，任何视图可见）· 详情页大号验证码卡片 |
+| 🔔 提醒 | 浏览器系统通知（页面在后台时弹出，点击直达邮件）· 标签页标题显示未读数 |
+| ⚡ 快捷操作 | 顶部搜索框输入名称直接创建邮箱并复制（按 `/` 聚焦）· 「全部」视图按邮箱多选筛选 · 回复 / 转发 · 查看原始邮件头 · 手机宽度预览 |
+| 🔗 分享 | 生成邮箱只读分享链接（1 小时 ~ 7 天），对方无需登录即可查看最近 30 封邮件和验证码 |
 | ✨ 创建邮箱 | 独立页面 · 随机名称长度区间 3–16 位（默认 3–5 位）· 一次生成 1/3/5/10 个 · 自定义前缀 · 有效期（永久/1 小时/1 天/7 天/30 天）|
 | ✉️ 发件 | Resend 集成 · 多域名密钥 · 发件记录 · 无发件权限的账号自动隐藏「写邮件」|
 | 👥 账号 | 管理员 / 普通用户 / 邮箱单独登录 / 访客演示 · 邮箱配额 · 邮箱归属隔离 |
@@ -213,6 +216,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 | `DELETE /api/emails?mailbox=xxx` | 清空某个邮箱 |
 | `DELETE /api/mailboxes?address=xxx` | 删除邮箱及其所有邮件 |
 | `POST /api/send` | 发信：`{"from":"a@example.com","to":"b@x.com","subject":"hi","text":"..."}`（需要 Resend）|
+| `GET /api/email/:id/headers` | 原始邮件头（只读取 .eml 前 64KB）：`{"headers":[{"name","value"}],"raw":"..."}` |
+| `POST /api/mailboxes/share` | 生成只读分享链接：`{"address":"x@example.com","expiresIn":86400}` → `{"url","token","expires_at"}`（600 秒 ~ 7 天）|
+| `GET /api/share/:token` | 公开接口（无需登录）：分享邮箱最近 30 封邮件 |
+| `GET /api/share/:token/email/:id` | 公开接口：分享邮箱里单封邮件的正文 |
 
 ### Python 示例
 
@@ -295,6 +302,8 @@ npx wrangler d1 execute maill_free_db --remote --command "SELECT COUNT(*) FROM m
 
 - **费用**：D1、R2 都有免费额度。建议设置 `MAIL_RETENTION_DAYS`，让旧邮件自动清理
 - **安全**：务必使用强 `ADMIN_PASSWORD`、`JWT_TOKEN`、`ADMIN_TOKEN`，并都设成「机密」类型；根令牌只放在请求头里
+- **分享链接**：用 `JWT_TOKEN` 签名，不存数据库。到期、删除或重建邮箱后自动失效；如需立刻作废所有分享链接，只能更换 `JWT_TOKEN`（所有人需要重新登录）
+- **浏览器通知**：需要用户在页面右上角点铃铛授权；只在页面处于后台时弹出
 - 改动明细见 [docs/optimization-review.md](docs/optimization-review.md)
 
 ## 许可证

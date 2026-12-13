@@ -56,8 +56,9 @@ type AppStateValue = {
   setMailboxLength: (value: number[]) => void
   setComposeForwardAddress: (value: string) => void
   selectMailbox: (address: string) => void
-  generateMailbox: () => Promise<void>
-  createMailbox: (local: string) => Promise<void>
+  /** 生成随机邮箱，返回新地址；domain 不传则用当前选中的域名 */
+  generateMailbox: (domain?: string) => Promise<string | undefined>
+  createMailbox: (local: string, domain?: string) => Promise<string | undefined>
   toggleFavorite: () => Promise<void>
   saveForward: () => Promise<void>
   copyMailbox: () => Promise<void>
@@ -113,7 +114,8 @@ export function AppStateProvider({
   const [mailboxes, setMailboxes] = useState<MailboxRecord[]>([])
   const [currentMailbox, setCurrentMailbox] = useState("")
   const [selectedDomain, setSelectedDomain] = useState("")
-  const [mailboxLength, setMailboxLength] = useState([10])
+  // 快速随机生成的默认长度（创建页有完整的长度区间设置）
+  const [mailboxLength, setMailboxLength] = useState([5])
   const [forwardAddress, setForwardAddress] = useState("")
   const [search, setSearch] = useState("")
 
@@ -191,14 +193,15 @@ export function AppStateProvider({
     setForwardAddress(mailbox?.forwardTo ?? "")
   }
 
-  const generateMailbox = async () => {
-    if (!selectedDomain || !domainsQuery.data?.length) {
-      return
+  const generateMailbox = async (domain?: string) => {
+    const targetDomain = domain || selectedDomain
+    if (!targetDomain || !domainsQuery.data?.length) {
+      return undefined
     }
 
     const created = await generateMailboxRequest(
       mailboxLength[0],
-      findDomainIndex(domainsQuery.data, selectedDomain),
+      findDomainIndex(domainsQuery.data, targetDomain),
     )
     setMailboxes((current) => {
       const exists = current.some((item) => item.address === created.email)
@@ -215,17 +218,19 @@ export function AppStateProvider({
       queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
       queryClient.invalidateQueries({ queryKey: ["quota"] }),
     ])
+    return created.email
   }
 
-  const createMailbox = async (local: string) => {
+  const createMailbox = async (local: string, domain?: string) => {
     const nextLocal = local.trim().toLowerCase()
-    if (!nextLocal || !selectedDomain || !domainsQuery.data?.length) {
-      return
+    const targetDomain = domain || selectedDomain
+    if (!nextLocal || !targetDomain || !domainsQuery.data?.length) {
+      return undefined
     }
 
     const created = await createMailboxRequest(
       nextLocal,
-      findDomainIndex(domainsQuery.data, selectedDomain),
+      findDomainIndex(domainsQuery.data, targetDomain),
     )
     setMailboxes((current) => {
       const exists = current.some((item) => item.address === created.email)
@@ -242,6 +247,7 @@ export function AppStateProvider({
       queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
       queryClient.invalidateQueries({ queryKey: ["quota"] }),
     ])
+    return created.email
   }
 
   const toggleFavorite = async () => {

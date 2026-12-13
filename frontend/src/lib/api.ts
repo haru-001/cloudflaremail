@@ -186,6 +186,7 @@ function mapUser(item: ApiUser): UserRecord {
     username: item.username,
     role: item.role,
     mailboxCount: item.mailbox_count ?? 0,
+    mailboxLimit: item.mailbox_limit ?? 10,
     canSend: Boolean(item.can_send),
     createdAt: item.created_at ?? "",
   }
@@ -522,6 +523,56 @@ export async function deleteSentEmail(id: number) {
   }
 }
 
+export type EmailHeader = { name: string; value: string }
+
+/** 原始邮件头（后端只读取 .eml 的前 64KB） */
+export async function fetchEmailHeaders(id: number) {
+  return requestJson<{ headers: EmailHeader[]; raw?: string }>(`/api/email/${id}/headers`)
+}
+
+export type MailboxShare = { url: string; token: string; mailbox: string; expires_at: string }
+
+/** 生成邮箱只读分享链接，expiresIn 为秒数（10 分钟 ~ 7 天） */
+export async function createMailboxShare(address: string, expiresIn: number) {
+  return requestJson<MailboxShare>("/api/mailboxes/share", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address, expiresIn }),
+  })
+}
+
+/** 分享页：公开接口，不带登录态，不触发 401 跳转 */
+async function requestShareJson<T>(path: string): Promise<T> {
+  const response = await fetch(path, { credentials: "omit", headers: { "Cache-Control": "no-cache" } })
+  if (!response.ok) {
+    let message = "分享链接无效或已过期"
+    try {
+      const data = (await response.json()) as { error?: string }
+      message = data.error || message
+    } catch {
+      // keep default
+    }
+    throw new ApiError(message, response.status)
+  }
+  return response.json() as Promise<T>
+}
+
+export async function fetchShare(token: string) {
+  const data = await requestShareJson<{ mailbox: string; expires_at: string; emails: ApiEmailListItem[] }>(
+    `/api/share/${encodeURIComponent(token)}`,
+  )
+  return {
+    mailbox: data.mailbox,
+    expiresAt: data.expires_at,
+    emails: (data.emails ?? []).map((item) => ({ ...mapEmail(item, data.mailbox, "inbox"), isRead: true })),
+  }
+}
+
+export async function fetchShareDetail(token: string, id: number, mailbox: string) {
+  const item = await requestShareJson<ApiEmailListItem>(`/api/share/${encodeURIComponent(token)}/email/${id}`)
+  return mapEmail(item, mailbox, "inbox")
+}
+
 export function getInboxEmailDownloadUrl(id: number) {
   return `/api/email/${id}/download`
 }
@@ -617,6 +668,7 @@ export async function updateUser(
     role?: "admin" | "user"
     can_send?: boolean
     mailboxLimit?: number
+    password?: string
   },
 ) {
   return requestJson<{ success: boolean }>(`/api/users/${id}`, {
@@ -626,8 +678,10 @@ export async function updateUser(
     },
     body: JSON.stringify({
       role: payload.role,
-      can_send: payload.can_send ? 1 : 0,
+      // 只提交传入的字段：原实现总是带上 can_send，单独修改邮箱上限时会把发件权限清零
+      can_send: typeof payload.can_send === "boolean" ? (payload.can_send ? 1 : 0) : undefined,
       mailboxLimit: payload.mailboxLimit,
+      password: payload.password || undefined,
     }),
   })
 }

@@ -14,6 +14,9 @@ const DashboardPage = lazy(() =>
 const LoginPage = lazy(() =>
   import("@/pages/login-page").then((module) => ({ default: module.LoginPage })),
 )
+const SharePage = lazy(() =>
+  import("@/pages/share-page").then((module) => ({ default: module.SharePage })),
+)
 const MailboxesPage = lazy(() =>
   import("@/pages/mailboxes-page").then((module) => ({ default: module.MailboxesPage })),
 )
@@ -55,8 +58,14 @@ function ForbiddenPage() {
 function AppRouter() {
   const pathname = usePathname()
   const { session, sessionReady } = useAppState()
+  // 邮箱只读分享页：/share/<token>，不需要登录
+  const shareToken = pathname.startsWith("/share/") ? decodeURIComponent(pathname.slice(7)) : ""
 
   useEffect(() => {
+    if (shareToken) {
+      return
+    }
+
     if (!sessionReady) {
       return
     }
@@ -75,7 +84,15 @@ function AppRouter() {
     if (session?.role === "mailbox" && pathname === "/create") {
       navigate("/app")
     }
-  }, [pathname, session, sessionReady])
+  }, [pathname, session, sessionReady, shareToken])
+
+  if (shareToken) {
+    return (
+      <Suspense fallback={<AppFallback />}>
+        <SharePage token={shareToken} />
+      </Suspense>
+    )
+  }
 
   if (!sessionReady) {
     return null
