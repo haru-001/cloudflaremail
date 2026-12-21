@@ -7,6 +7,7 @@ import {
   Check,
   Clock,
   Copy,
+  Eraser,
   Forward,
   Inbox,
   KeyRound,
@@ -25,6 +26,7 @@ import type React from "react"
 import { toast } from "sonner"
 
 import { AppShell } from "@/components/app-shell"
+import { CleanupCodesDialog } from "@/components/cleanup-codes-dialog"
 import { ShareMailboxDialog } from "@/components/share-mailbox-dialog"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
@@ -155,7 +157,8 @@ function StatusPill({
 
 export function MailboxesPage() {
   const queryClient = useQueryClient()
-  const { search, setSearch, selectMailbox, session, domains } = useAppState()
+  const { search, setSearch, selectMailbox, session, domains, overview } = useAppState()
+  const [cleanupOpen, setCleanupOpen] = useState(false)
   const [page, setPage] = useState(1)
   const [filter, setFilter] = useState<FilterKey>("all")
   const [domainFilter, setDomainFilter] = useState("")
@@ -508,17 +511,25 @@ export function MailboxesPage() {
           <section className={`${panelClassName()} p-4`}>
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h1 className="text-lg font-semibold tracking-tight text-foreground">我的邮箱</h1>
+                <h1 className="text-lg font-semibold tracking-tight text-foreground">{overview ? "全站邮箱（总览）" : "我的邮箱"}</h1>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   共 <span className="font-semibold text-foreground">{total}</span> 个邮箱 · 点击地址查看收件
                 </p>
               </div>
-              {canCreate ? (
-                <Button size="sm" className="rounded-xl" onClick={() => navigate("/create")}>
-                  <Sparkles className="h-4 w-4" />
-                  创建邮箱
-                </Button>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {canCreate ? (
+                  <Button size="sm" variant="outline" className="rounded-xl" onClick={() => setCleanupOpen(true)}>
+                    <Eraser className="h-4 w-4" />
+                    清理旧验证码
+                  </Button>
+                ) : null}
+                {canCreate ? (
+                  <Button size="sm" className="rounded-xl" onClick={() => navigate("/create")}>
+                    <Sparkles className="h-4 w-4" />
+                    创建邮箱
+                  </Button>
+                ) : null}
+              </div>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <div className="inline-flex rounded-xl bg-secondary p-1">
@@ -931,6 +942,7 @@ export function MailboxesPage() {
         </Dialog>
 
         <ShareMailboxDialog address={shareAddress} open={shareOpen} onOpenChange={setShareOpen} />
+        <CleanupCodesDialog open={cleanupOpen} onOpenChange={setCleanupOpen} />
 
         <ConfirmDialog
           open={confirmState.open}

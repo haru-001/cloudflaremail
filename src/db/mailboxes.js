@@ -4,7 +4,6 @@
  */
 
 import {
-  getCachedMailboxId,
   updateMailboxIdCache,
   invalidateMailboxCache,
   invalidateSystemStatCache,
@@ -13,6 +12,11 @@ import {
 
 /**
  * 获取或创建邮箱ID，如果邮箱不存在则自动创建
+ *
+ * 不再使用进程内的「地址 → id」缓存：Worker 有多个实例，缓存只在本实例有效。
+ * 邮箱被删除（手动删除 / 到期回收）后同名地址再创建时，其它实例仍拿着旧 id，
+ * 会把用户关联写到已删除的 id 上 —— 新建的邮箱在列表和「全部」里看不到，直到缓存过期。
+ * 现在用一条 UPSERT ... RETURNING 直接从库里拿 id（按 address 唯一索引，一次读写）。
  * @param {object} db - 数据库连接对象
  * @param {string} address - 邮箱地址
  * @returns {Promise<number>} 邮箱ID
@@ -21,55 +25,36 @@ import {
 export async function getOrCreateMailboxId(db, address) {
   const normalized = String(address || '').trim().toLowerCase();
   if (!normalized) throw new Error('无效的邮箱地址');
-  
-  // 先检查缓存
-  const cachedId = await getCachedMailboxId(db, normalized);
-  if (cachedId) {
-    // 更新访问时间（使用后台任务，不阻塞主流程）
-    db.prepare('UPDATE mailboxes SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .bind(cachedId).run().catch(() => {});
-    return cachedId;
-  }
-  
-  // 解析邮箱地址
-  let local_part = '';
-  let domain = '';
   const at = normalized.indexOf('@');
-  if (at > 0 && at < normalized.length - 1) {
-    local_part = normalized.slice(0, at);
-    domain = normalized.slice(at + 1);
+  if (at <= 0 || at >= normalized.length - 1) throw new Error('无效的邮箱地址');
+  const local_part = normalized.slice(0, at);
+  const domain = normalized.slice(at + 1);
+
+  let row = null;
+  try {
+    row = await db.prepare(
+      `INSERT INTO mailboxes (address, local_part, domain, password_hash, last_accessed_at)
+       VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)
+       ON CONFLICT(address) DO UPDATE SET last_accessed_at = CURRENT_TIMESTAMP
+       RETURNING id, (created_at >= datetime('now', '-5 seconds')) AS is_new`
+    ).bind(normalized, local_part, domain).first();
+  } catch (_) {
+    // 极旧的 SQLite 不支持 UPSERT/RETURNING 时回退到先查后插
+    const existing = await db.prepare('SELECT id FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).first();
+    if (existing?.id) return Number(existing.id);
+    await db.prepare(
+      'INSERT OR IGNORE INTO mailboxes (address, local_part, domain, password_hash, last_accessed_at) VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)'
+    ).bind(normalized, local_part, domain).run();
+    row = await db.prepare('SELECT id FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).first();
   }
-  if (!local_part || !domain) throw new Error('无效的邮箱地址');
-  
-  // 再次查询数据库（避免并发创建）
-  const existing = await db.prepare('SELECT id FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).all();
-  if (existing.results && existing.results.length > 0) {
-    const id = existing.results[0].id;
-    updateMailboxIdCache(normalized, id);
-    await db.prepare('UPDATE mailboxes SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?').bind(id).run();
-    return id;
-  }
-  
-  // 创建新邮箱
-  await db.prepare(
-    'INSERT INTO mailboxes (address, local_part, domain, password_hash, last_accessed_at) VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)'
-  ).bind(normalized, local_part, domain).run();
-  
-  // 查询新创建的ID
-  const created = await db.prepare('SELECT id FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).all();
-  const newId = created.results[0].id;
-  
-  // 更新缓存
-  updateMailboxIdCache(normalized, newId);
-  
-  // 使系统统计缓存失效（邮箱数量变化）
+  if (!row?.id) throw new Error('创建邮箱失败');
+  updateMailboxIdCache(normalized, row.id);
   invalidateSystemStatCache('total_mailboxes');
-  
-  return newId;
+  return Number(row.id);
 }
 
 /**
- * 根据邮箱地址获取邮箱ID
+ * 根据邮箱地址获取邮箱ID（直接查库，按 address 唯一索引只读一行；不用进程缓存，避免删除重建后拿到旧 id）
  * @param {object} db - 数据库连接对象
  * @param {string} address - 邮箱地址
  * @returns {Promise<number|null>} 邮箱ID，如果不存在返回null
@@ -77,9 +62,12 @@ export async function getOrCreateMailboxId(db, address) {
 export async function getMailboxIdByAddress(db, address) {
   const normalized = String(address || '').trim().toLowerCase();
   if (!normalized) return null;
-  
-  // 使用缓存
-  return await getCachedMailboxId(db, normalized);
+  const row = await db.prepare('SELECT id FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).first();
+  if (!row?.id) {
+    invalidateMailboxCache(normalized);
+    return null;
+  }
+  return Number(row.id);
 }
 
 /**

@@ -799,3 +799,60 @@ curl "https://your.domain/api/session?admin_token=<JWT_TOKEN>"
 | 403 | 权限不足（演示模式限制或角色限制） |
 | 404 | 资源不存在 |
 | 500 | 服务器内部错误 |
+
+---
+
+## 2026-12 新增接口
+
+### 范围参数 `scope=all`（管理员「总览」）
+
+管理员默认和普通用户一样，只看自己名下的邮箱和邮件。下列接口带上 `scope=all` 时返回全站数据（非管理员带了也无效）：
+
+`GET /api/mailboxes` · `GET /api/emails/recent` · `GET /api/emails/search` · `GET /api/emails/unread-counts` · `POST /api/emails/mark-read` · `POST /api/emails/cleanup-codes`
+
+`GET /api/mailboxes?scope=all&owner=用户名` 可只看某个用户的邮箱。返回里每个邮箱带 `is_owned`（是否在自己名下）。
+
+普通用户的范围 = 名下邮箱 + 被授权域名下的全部邮箱。
+
+### POST /api/emails/cleanup-codes
+
+批量清理旧验证码邮件。
+
+```json
+{ "days": 7, "mode": "delete", "mailbox": "可选，只清这个邮箱", "all": false }
+```
+
+- `days`：清理多少天前收到的（默认 7）
+- `mode`：`delete` 删除邮件（含 R2 原始文件）；`clear` 只清掉验证码标记，邮件保留
+- `all: true`：不限验证码邮件，删除这段时间之前的所有邮件
+
+返回 `{ success, deleted, cleared, hasMore }`。每次最多处理约 3000 封，`hasMore: true` 时再调一次。
+
+也可以设置环境变量 `CODE_RETENTION_DAYS=7`，由每小时的定时任务自动删除 7 天前的验证码邮件。
+
+### POST /api/users/clear-emails（严格管理员）
+
+批量清空用户名下邮箱里的邮件，邮箱本身保留。
+
+```json
+{ "userIds": [2, 3], "days": 0, "onlyCodes": false, "includeDomains": false }
+```
+
+- `days`：只删 N 天前的，0 = 全部
+- `onlyCodes`：只删验证码邮件
+- `includeDomains`：连同授权给这些用户的整个域名下的邮件
+
+返回 `{ success, deleted, hasMore }`。
+
+### 根域名授权（严格管理员）
+
+| 接口 | 说明 |
+|------|------|
+| `GET /api/admin/domains` | 每个域名：`is_private`、`mailbox_count`、被授权的 `users` |
+| `POST /api/admin/domains/private` `{ domain, is_private }` | 设为私有 / 公开。私有域名只有被授权的用户和管理员能看到、能创建邮箱 |
+| `POST /api/admin/domains/grant` `{ domain, username }` | 把整个根域名授权给用户 |
+| `POST /api/admin/domains/revoke` `{ domain, username }` | 取消授权 |
+| `GET /api/users/:id/domains` | 用户被授权的域名（管理员或本人） |
+| `GET /api/domains?detail=1` | 当前用户可用的域名 `{ domains, granted }` |
+
+被授权的用户：可以在该域名下创建任意地址，**不占邮箱上限**；能看到、读取该域名下所有邮箱的邮件（包括 catch-all 自动收进来的地址）。

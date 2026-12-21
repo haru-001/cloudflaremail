@@ -113,6 +113,7 @@ export function CreatePage() {
     mailboxesLoading,
     quota,
     selectMailbox,
+    addLocalMailboxes,
   } = useAppState()
 
   const [mode, setMode] = useState<"random" | "custom">("random")
@@ -181,6 +182,8 @@ export function CreatePage() {
             const length = randomBetween(minLength, maxLength)
             const response = await generateMailboxRequest(length, domainIndex, ttl)
             results.push({ address: response.email, createdAt: Date.now(), mode: "random", expiresAt: response.expires_at })
+            // 建一个就放进本地列表一个：控制台的邮箱选择器和「全部」视图立刻能看到，不用等整批建完再重新拉取
+            addLocalMailboxes([{ address: response.email, expiresAt: response.expires_at }])
             done = true
           } catch (error) {
             lastError = getErrorMessage(error, "生成失败")
@@ -214,6 +217,7 @@ export function CreatePage() {
       setBusy(true)
       const response = await createMailboxRequest(normalizedLocal, domainIndex, ttl)
       pushCreated([{ address: response.email, createdAt: Date.now(), mode: "custom", expiresAt: response.expires_at }])
+      addLocalMailboxes([{ address: response.email, expiresAt: response.expires_at }])
       selectMailbox(response.email)
       setLocalPart("")
       await refreshLists()

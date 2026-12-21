@@ -104,3 +104,24 @@ CREATE INDEX IF NOT EXISTS idx_sent_emails_resend_id ON sent_emails(resend_id);
 CREATE INDEX IF NOT EXISTS idx_sent_emails_status_created ON sent_emails(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sent_emails_from_addr ON sent_emails(from_addr);
 
+
+-- 域名授权：管理员把整个根域名授权给用户（可在该域名下任意建邮箱，并查看该域名下全部邮件）
+CREATE TABLE IF NOT EXISTS user_domains (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  domain TEXT NOT NULL,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(user_id, domain),
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- 域名设置：is_private = 1 时只有被授权的用户和管理员能使用该域名
+CREATE TABLE IF NOT EXISTS domain_settings (
+  domain TEXT PRIMARY KEY,
+  is_private INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_domains_user ON user_domains(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_domains_domain ON user_domains(domain);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_domain ON mailboxes(domain);

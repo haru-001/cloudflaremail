@@ -26,3 +26,14 @@ export {
   recordSentEmail,
   updateSentEmail
 } from './sentEmails.js';
+export {
+  ensureDomainTables,
+  normalizeDomain,
+  getUserDomains,
+  getPrivateDomains,
+  getAvailableDomains,
+  setDomainPrivate,
+  grantDomainToUser,
+  revokeDomainFromUser,
+  listDomainOverview
+} from './domains.js';

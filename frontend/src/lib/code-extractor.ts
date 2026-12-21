@@ -56,12 +56,13 @@ const CJK_KW = `(?:${KEYWORD_LIST.filter(k => /[\p{Script=Han}\p{Script=Hiragana
 // \b is ASCII-only, so word boundaries use \p{L} lookarounds to also work for "é" / "è".
 const DELIM = '\\s{0,3}(?:[:：=—–]|(?<!\\p{L})(?:is|was|ist|est|es|é|è)(?!\\p{L})|是|为|為|は|는|은|です|הוא)[\\s:：]{0,8}';
 // Optional opening/closing bracket or quote around the code.
-const OPEN = '[\\[【(（「『"\'“]?\\s{0,3}';
+const OPEN = '[\\[【(（「『"\'“#]?\\s{0,3}';
 const CLOSE = '\\s{0,3}[\\]】)）」』"\'”]?';
 
 // Not part of a larger number, amount, decimal, time or phone number.
 const NUM_BEFORE = '(?<![\\w+\\-/])(?<!\\d[.,:：])(?<![$€£¥₹]\\s?)(?<!\\bRs\\.?\\s?)';
-const NUM_AFTER = '(?![\\w/%]|[ -]\\d|[.,:]\\d|\\s?(?:USD|EUR|GBP|RMB|CNY|元|円|원))';
+// 「2026年」「12月」这类日期里的数字也不是验证码
+const NUM_AFTER = '(?![\\w/%]|[ -]\\d|[.,:]\\d|\\s?(?:USD|EUR|GBP|RMB|CNY|元|円|원|年|月|日|号|號|点|點|时|時|分钟|分鐘|秒))';
 // Digit codes, optionally grouped (123-456, 591 204, 12 34 56, 8 4 9 2 0 1) or letter-prefixed (G-482913).
 const DIGIT_CODE = `${NUM_BEFORE}(?:[A-Z]{1,3}-)?`
     + '(\\d{3}[ -]\\d{3}|\\d{4}[ -]\\d{4}|\\d{2}[ -]\\d{2}[ -]\\d{2}|\\d(?: \\d){3,7}|\\d{4,8})'
@@ -74,6 +75,8 @@ const ANY_CODE = `(?:${DIGIT_CODE}|${ALNUM_CODE})`;
 const FILLER = '(?:\\s{1,3}[^\\s。！？!?]{0,40}[^\\s。！？!?.,:])(?:\\s{1,3}[^\\s。！？!?]{0,40}[^\\s。！？!?.,:]){0,8}?';
 // Words allowed between "123456 is your" and the keyword, e.g. "Google".
 const NAME_FILLER = '(?:[\\p{L}\\d.\'’&-]{1,40}\\s{1,3}){0,4}';
+
+const FILLER_PATTERN: RegExp = new RegExp(`${KW}${FILLER}${DELIM}${OPEN}${ANY_CODE}`, 'giu');
 
 const PATTERNS: RegExp[] = [
     // "verification code: 123456" / "验证码是 123-456" / "認証コードは 123456 です"
@@ -88,7 +91,7 @@ const PATTERNS: RegExp[] = [
     // "123-456 — код для входа"
     new RegExp(`${ANY_CODE}\\s{0,3}[—–]\\s{0,3}${KW}`, 'giu'),
     // "OTP for payment of Rs 5000 is 482913" / "קוד האימות שלך הוא 123456"
-    new RegExp(`${KW}${FILLER}${DELIM}${OPEN}${ANY_CODE}`, 'giu'),
+    FILLER_PATTERN,
     // "验证码123456" / "인증번호 [736251]" / "ワンタイムパスコード「123456」" (no delimiter, digits only)
     new RegExp(`${KW}\\s{0,3}${OPEN}${DIGIT_CODE}`, 'giu'),
     // "Enter this code to sign in\n 591 204" / "enter the code below:\nAB12CD" — code on its own line
@@ -151,7 +154,9 @@ export function extractCode(text: string): string | null {
     if (!VERIFY_CONTEXT.test(normalized)) return null;
 
     for (const pattern of PATTERNS) {
-        const code = findCode(normalized, pattern);
+        // 紧跟在关键词后（或「xxx 是你的验证码」）的 4 位数也可能是 2019、2031 这样的码，不当年份排除；
+        // 关键词和码之间隔着其它词（FILLER）时仍排除年份，避免「验证码 2026 年 12 月…」这类误判
+        const code = findCode(normalized, pattern, pattern !== FILLER_PATTERN);
         if (code) return code;
     }
 
@@ -176,18 +181,18 @@ function normalizeText(text: string): string {
         .replace(/[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}/g, ' ');
 }
 
-function findCode(text: string, pattern: RegExp): string | null {
+function findCode(text: string, pattern: RegExp, allowYear = false): string | null {
     for (const match of text.matchAll(pattern)) {
         const raw = match.slice(1).find(group => group !== undefined);
         const code = raw?.replace(/[ -]/g, '');
-        if (code && isPlausibleCode(code)) return code;
+        if (code && isPlausibleCode(code, allowYear)) return code;
     }
     return null;
 }
 
-function isPlausibleCode(code: string): boolean {
+function isPlausibleCode(code: string, allowYear = false): boolean {
     if (/^\d+$/.test(code)) {
-        return code.length >= 4 && code.length <= 8 && !looksLikeDate(code);
+        return code.length >= 4 && code.length <= 8 && !looksLikeDate(code, allowYear);
     }
     // Alphanumeric codes must contain a digit, so words like "EXPIRED" or "NEVER" are not codes.
     return code.length >= 4 && code.length <= 10 && /\d/.test(code) && /^[A-Za-z0-9]+$/.test(code);
@@ -198,9 +203,9 @@ function isPlausibleCode(code: string): boolean {
  * - 4 digits matching 19xx or 20xx → year (e.g. 2026)
  * - 8 digits matching YYYYMMDD with plausible month/day → date (e.g. 20260411)
  */
-function looksLikeDate(digits: string): boolean {
-    // 4-digit year: 1900-2099
-    if (digits.length === 4) {
+function looksLikeDate(digits: string, allowYear = false): boolean {
+    // 4-digit year: 1900-2099 (skipped when the code sits right after a keyword)
+    if (digits.length === 4 && !allowYear) {
         const n = parseInt(digits, 10);
         if (n >= 1900 && n <= 2099) return true;
     }
@@ -247,5 +252,5 @@ function safeCodePoint(n: number): string {
 /** 后端存的旧值是否还像验证码（旧规则可能把年份、邮编写进库） */
 export function isStoredCodePlausible(code: string | null | undefined): boolean {
     const clean = String(code || '').replace(/[ -]/g, '');
-    return clean.length > 0 && isPlausibleCode(clean);
+    return clean.length > 0 && isPlausibleCode(clean, true);
 }

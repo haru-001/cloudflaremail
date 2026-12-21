@@ -2,6 +2,8 @@ import type { ReactNode } from "react"
 import { useState } from "react"
 import {
   BookOpen,
+  Eye,
+  EyeOff,
   LayoutGrid,
   Mail,
   Menu,
@@ -46,7 +48,8 @@ export function AppShell({
   headerContent,
   accountMenuExtra,
 }: AppShellProps) {
-  const { session } = useAppState()
+  const { session, overview, setOverview } = useAppState()
+  const isAdmin = session?.role === "admin"
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const visibleNavItems = navItems.filter((item) =>
     item.route === "/admin"
@@ -95,6 +98,19 @@ export function AppShell({
                 )}
 
                 <div className="ml-auto flex items-center gap-2">
+                  {isAdmin ? (
+                    <Button
+                      variant={overview ? "default" : "outline"}
+                      size="sm"
+                      className="h-9 gap-1.5 rounded-xl px-3"
+                      onClick={() => setOverview(!overview)}
+                      aria-pressed={overview}
+                      title={overview ? "正在查看全站所有用户的邮箱和邮件，点击回到只看自己" : "默认只看自己名下的邮箱和邮件，点击查看全站"}
+                    >
+                      {overview ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+                      <span className="hidden sm:inline">{overview ? "总览中" : "总览"}</span>
+                    </Button>
+                  ) : null}
                   <AccountMenu extra={accountMenuExtra} />
                   <Button
                     variant="outline"

@@ -11,7 +11,7 @@ import { extractCode, joinSubjectAndBody } from './codeExtractor.js';
  * postal-mime 能正确处理各种字符集（GBK/Big5/ISO-2022-JP 等）、嵌套 multipart、RFC 2047 编码，
  * 解决原手写解析器的中文乱码和多段邮件正文丢失问题。解析失败时回退到原解析器。
  * @param {string|ArrayBuffer|Uint8Array} raw - 原始邮件内容（EML）；优先传 ArrayBuffer，字符集识别更准确
- * @returns {Promise<{text:string, html:string}>}
+ * @returns {Promise<{text:string, html:string, subject?:string}>}
  */
 export async function parseEmailBody(raw) {
   if (!raw) return { text: '', html: '' };
@@ -19,7 +19,10 @@ export async function parseEmailBody(raw) {
     const email = await PostalMime.parse(raw);
     const text = email.text || '';
     const html = email.html || '';
-    if (text || html) return { text, html };
+    // 主题按 RFC 2047 解码后的值（Cloudflare 的 message.headers.get('subject') 给的是未解码的 =?UTF-8?B?...?=）
+    const subject = typeof email.subject === 'string' ? email.subject : '';
+    if (text || html) return { text, html, subject };
+    if (subject) return { ...parseEmailBodyLegacy(typeof raw === 'string' ? raw : new TextDecoder().decode(raw)), subject };
   } catch (e) {
     console.warn('postal-mime 解析失败，回退到内置解析器:', e?.message || e);
   }
@@ -70,7 +73,7 @@ function parseEntity(headers, body) {
         if (!html && nested.html) html = nested.html;
         if (!text && nested.text) text = nested.text;
       } else if (pct.startsWith('message/rfc822')) {
-        const nested = parseEmailBody(pb);
+        const nested = parseEmailBodyLegacy(pb);
         if (!html && nested.html) html = nested.html;
         if (!text && nested.text) text = nested.text;
       } else if (pct.includes('rfc822-headers')) {
@@ -244,9 +247,16 @@ function textToHtml(text) {
  * @returns {string} 提取的验证码，未找到返回空字符串
  */
 export function extractVerificationCode({ subject = '', text = '', html = '' } = {}) {
+  const subj = String(subject || '');
   const plain = String(text || '').trim();
-  const body = plain || htmlToText(html);
-  return extractCode(joinSubjectAndBody(String(subject || ''), body)) || '';
+  const htmlText = html ? htmlToText(html) : '';
+  // 先用纯文本；很多邮件的纯文本部分只有「请在浏览器中查看」，验证码只在 HTML 里，所以再用 HTML 兜底
+  if (plain) {
+    const code = extractCode(joinSubjectAndBody(subj, plain));
+    if (code) return code;
+    if (!htmlText) return '';
+  }
+  return extractCode(joinSubjectAndBody(subj, htmlText)) || '';
 }
 
 /**

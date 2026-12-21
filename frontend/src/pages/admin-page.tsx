@@ -4,7 +4,11 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Eraser,
+  Globe,
   KeyRound,
+  Lock,
+  LockOpen,
   Loader2,
   Mailbox,
   Minus,
@@ -24,11 +28,18 @@ import { toast } from "sonner"
 import { AppShell } from "@/components/app-shell"
 import {
   assignUserMailbox,
+  clearUsersEmails,
   createUser,
   deleteUser,
+  fetchDomainOverview,
+  fetchUserDomains,
   fetchUserMailboxes,
   fetchUsersPage,
   getErrorMessage,
+  grantUserDomain,
+  revokeUserDomain,
+  searchAllMailboxes,
+  setDomainPrivate,
   unassignUserMailbox,
   updateUser,
 } from "@/lib/api"
@@ -107,7 +118,7 @@ function Switch({ checked, disabled, onChange }: { checked: boolean; disabled?: 
 
 export function AdminPage() {
   const queryClient = useQueryClient()
-  const { session, users, mailboxes } = useAppState()
+  const { session, users } = useAppState()
   const [page, setPage] = useState(1)
   const [userKeyword, setUserKeyword] = useState("")
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
@@ -123,7 +134,22 @@ export function AdminPage() {
   const [passwordDraft, setPasswordDraft] = useState("")
   const [mailboxKeyword, setMailboxKeyword] = useState("")
   const [deleteTarget, setDeleteTarget] = useState<UserRecord | null>(null)
+  // 批量清空邮件：勾选的用户 + 清空选项
+  const [checkedUserIds, setCheckedUserIds] = useState<number[]>([])
+  const [clearTargets, setClearTargets] = useState<UserRecord[]>([])
+  const [clearDays, setClearDays] = useState("0")
+  const [clearOnlyCodes, setClearOnlyCodes] = useState(false)
+  const [clearIncludeDomains, setClearIncludeDomains] = useState(false)
   const activeSenders = users.filter((user) => user.canSend).length
+
+  // 域名授权总览：每个域名是否私有、授权给了谁
+  const domainsQuery = useQuery({
+    queryKey: ["admin-domains"],
+    queryFn: fetchDomainOverview,
+    enabled: session?.role === "admin",
+  })
+  const domainRows = domainsQuery.data ?? []
+  const totalMailboxes = domainRows.reduce((sum, row) => sum + row.mailbox_count, 0)
 
   const usersQuery = useQuery({
     queryKey: ["users-page", page],
@@ -148,10 +174,22 @@ export function AdminPage() {
   const assigned = userMailboxesQuery.data ?? []
   const assignedAddresses = new Set(assigned.map((item) => item.address))
   const keyword = mailboxKeyword.trim().toLowerCase()
-  const assignable = mailboxes
+  // 分配邮箱要能搜到全站的邮箱（管理员自己的列表默认只有自己名下的）
+  const assignSearchQuery = useQuery({
+    queryKey: ["admin-assign-search", keyword],
+    queryFn: () => searchAllMailboxes(keyword, 60),
+    enabled: Boolean(selectedUser),
+    staleTime: 10_000,
+  })
+  const assignable = (assignSearchQuery.data ?? [])
     .filter((mailbox) => !assignedAddresses.has(mailbox.address))
-    .filter((mailbox) => !keyword || mailbox.address.toLowerCase().includes(keyword))
     .slice(0, 50)
+  const userDomainsQuery = useQuery({
+    queryKey: ["user-domains", selectedUser?.id ?? null],
+    queryFn: () => fetchUserDomains(selectedUser?.id as number),
+    enabled: Boolean(selectedUser),
+  })
+  const grantedDomains = new Set(userDomainsQuery.data ?? [])
   const limit = selectedUser?.mailboxLimit ?? 10
   const usage = selectedUser ? Math.min(100, Math.round(((assigned.length || selectedUser.mailboxCount) / Math.max(limit, 1)) * 100)) : 0
 
@@ -163,7 +201,74 @@ export function AdminPage() {
       queryClient.invalidateQueries({ queryKey: ["mailboxes"] }),
       queryClient.invalidateQueries({ queryKey: ["mailboxes-page"] }),
       queryClient.invalidateQueries({ queryKey: ["quota"] }),
+      queryClient.invalidateQueries({ queryKey: ["admin-domains"] }),
+      queryClient.invalidateQueries({ queryKey: ["user-domains"] }),
+      queryClient.invalidateQueries({ queryKey: ["admin-assign-search"] }),
     ])
+  }
+
+  const toggleUserDomain = async (user: UserRecord, domain: string) => {
+    const granted = grantedDomains.has(domain)
+    setBusy(`domain:${domain}`)
+    try {
+      if (granted) await revokeUserDomain(user.username, domain)
+      else await grantUserDomain(user.username, domain)
+      await refreshAdminData()
+      toast.success(granted ? `已取消 ${user.username} 的 ${domain} 授权` : `已把 ${domain} 授权给 ${user.username}`)
+    } catch (error) {
+      toast.error(getErrorMessage(error, "更新域名授权失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const toggleDomainPrivate = async (domain: string, isPrivate: boolean) => {
+    setBusy(`private:${domain}`)
+    try {
+      await setDomainPrivate(domain, isPrivate)
+      await refreshAdminData()
+      toast.success(isPrivate ? `${domain} 已设为私有，只有被授权的用户能用` : `${domain} 已设为公开`)
+    } catch (error) {
+      toast.error(getErrorMessage(error, "更新域名设置失败"))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const toggleChecked = (id: number) =>
+    setCheckedUserIds((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]))
+
+  const openClearDialog = (targets: UserRecord[]) => {
+    if (!targets.length) return
+    setClearDays("0")
+    setClearOnlyCodes(false)
+    setClearIncludeDomains(false)
+    setClearTargets(targets)
+  }
+
+  const handleClearEmails = async () => {
+    if (!clearTargets.length) return
+    setBusy("clear")
+    try {
+      const result = await clearUsersEmails({
+        userIds: clearTargets.map((user) => user.id),
+        days: Number(clearDays) || 0,
+        onlyCodes: clearOnlyCodes,
+        includeDomains: clearIncludeDomains,
+      })
+      await Promise.all(
+        ["recent-inbox", "inbox", "unread-counts", "search-inbox", "email-detail"].map((key) =>
+          queryClient.invalidateQueries({ queryKey: [key] }),
+        ),
+      )
+      toast.success(`已删除 ${result.deleted} 封邮件`)
+      setClearTargets([])
+      setCheckedUserIds([])
+    } catch (error) {
+      toast.error(getErrorMessage(error, "清空邮件失败"))
+    } finally {
+      setBusy(null)
+    }
   }
 
   const selectUser = (id: number) => {
@@ -325,7 +430,7 @@ export function AdminPage() {
             />
             <StatCard icon={<Users className="h-5 w-5" />} label="用户" value={total || users.length} tone="bg-sky-500/12 text-sky-600 dark:text-sky-300" />
             <StatCard icon={<Send className="h-5 w-5" />} label="可发件用户" value={activeSenders} tone="bg-emerald-500/12 text-emerald-600 dark:text-emerald-300" />
-            <StatCard icon={<Mailbox className="h-5 w-5" />} label="邮箱" value={mailboxes.length} tone="bg-amber-500/12 text-amber-600 dark:text-amber-300" />
+            <StatCard icon={<Mailbox className="h-5 w-5" />} label="全站邮箱" value={totalMailboxes} tone="bg-amber-500/12 text-amber-600 dark:text-amber-300" />
           </section>
 
           <section className="grid min-h-[520px] gap-3 lg:grid-cols-[320px_minmax(0,1fr)]">
@@ -350,16 +455,29 @@ export function AdminPage() {
                 ) : (
                   filteredUsers.map((user) => {
                     const active = selectedUser?.id === user.id
+                    const checked = checkedUserIds.includes(user.id)
                     return (
-                      <button
+                      <div
                         key={user.id}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => selectUser(user.id)}
-                        className={`relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") selectUser(user.id)
+                        }}
+                        className={`relative flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
                           active ? "bg-primary/10 ring-1 ring-primary/20" : "hover:bg-foreground/[0.04]"
                         }`}
                       >
                         {active ? <span className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-full bg-primary" /> : null}
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={() => toggleChecked(user.id)}
+                          aria-label={`选择 ${user.username}`}
+                          className="size-3.5 shrink-0 accent-[var(--color-primary)]"
+                        />
                         <UserAvatar name={user.username} />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
@@ -380,11 +498,28 @@ export function AdminPage() {
                             ) : null}
                           </div>
                         </div>
-                      </button>
+                      </div>
                     )
                   })
                 )}
               </div>
+              {checkedUserIds.length > 0 ? (
+                <div className="flex items-center gap-2 border-t border-border bg-primary/5 px-3 py-2">
+                  <span className="min-w-0 flex-1 text-xs text-foreground">已选 {checkedUserIds.length} 个用户</span>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    className="h-7 rounded-lg px-2 text-xs"
+                    onClick={() => openClearDialog(userRows.filter((user) => checkedUserIds.includes(user.id)))}
+                  >
+                    <Eraser className="h-3.5 w-3.5" />
+                    清空邮件
+                  </Button>
+                  <Button variant="ghost" size="sm" className="h-7 rounded-lg px-2 text-xs" onClick={() => setCheckedUserIds([])}>
+                    取消
+                  </Button>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between border-t border-border px-3 py-2.5 text-xs text-muted-foreground">
                 <span className="tabular-nums">
                   {page} / {totalPages} 页 · 共 {Math.max(total, userRows.length)} 人
@@ -438,6 +573,10 @@ export function AdminPage() {
                       <div className="mt-0.5 text-xs text-muted-foreground">创建于 {formatDate(selectedUser.createdAt)} · ID {selectedUser.id}</div>
                     </div>
                     <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" className="rounded-xl" onClick={() => openClearDialog([selectedUser])}>
+                        <Eraser className="h-3.5 w-3.5" />
+                        清空邮件
+                      </Button>
                       <Button variant="outline" size="sm" className="rounded-xl" onClick={() => setPasswordOpen(true)}>
                         <KeyRound className="h-3.5 w-3.5" />
                         改密码
@@ -474,7 +613,7 @@ export function AdminPage() {
                             <ShieldCheck className="h-3.5 w-3.5 text-primary" />
                             管理员
                           </div>
-                          <div className="mt-0.5 text-[11px] text-muted-foreground">可以查看和管理所有邮箱</div>
+                          <div className="mt-0.5 text-[11px] text-muted-foreground">可以管理所有邮箱；默认只看自己的，点顶部「总览」看全站</div>
                         </div>
                         <Switch checked={selectedUser.role === "admin"} disabled={busy === "role"} onChange={() => void handleToggleRole(selectedUser)} />
                       </div>
@@ -523,6 +662,50 @@ export function AdminPage() {
                             </Button>
                           ) : null}
                         </div>
+                      </div>
+                    </div>
+
+                    {/* 根域名授权 */}
+                    <div className="grid content-start gap-2 border-t border-border p-4 md:order-last md:col-span-2 md:p-5">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                          <Globe className="h-3.5 w-3.5" />
+                          根域名授权
+                        </div>
+                        <span className="text-[11px] text-muted-foreground">授权后可在该域名下任意创建邮箱（不占上限），并看到该域名下的全部邮件</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {domainRows.length === 0 ? (
+                          <span className="text-xs text-muted-foreground">{domainsQuery.isLoading ? "加载中..." : "没有配置域名"}</span>
+                        ) : (
+                          domainRows.map((row) => {
+                            const granted = grantedDomains.has(row.domain)
+                            return (
+                              <button
+                                key={row.domain}
+                                type="button"
+                                disabled={busy === `domain:${row.domain}` || userDomainsQuery.isLoading}
+                                onClick={() => void toggleUserDomain(selectedUser, row.domain)}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs transition disabled:opacity-60 ${
+                                  granted
+                                    ? "border-primary/40 bg-primary/10 text-primary"
+                                    : "border-border text-muted-foreground hover:bg-muted hover:text-foreground"
+                                }`}
+                                title={granted ? "点击取消授权" : "点击授权"}
+                              >
+                                {busy === `domain:${row.domain}` ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : granted ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Plus className="h-3 w-3" />
+                                )}
+                                @{row.domain}
+                                {row.is_private ? <Lock className="h-3 w-3 opacity-70" /> : null}
+                              </button>
+                            )
+                          })
+                        )}
                       </div>
                     </div>
 
@@ -597,6 +780,48 @@ export function AdminPage() {
                   </div>
                 </>
               )}
+            </div>
+          </section>
+
+          {/* 域名设置：私有 / 公开，以及授权给了谁 */}
+          <section className={`${panelClassName()} p-4 md:p-5`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                  <Globe className="h-4 w-4 text-primary" />
+                  域名
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  公开域名所有用户都能创建邮箱；设为私有后，只有被授权的用户能看到和使用。把域名授权给用户请在上方用户详情里操作。
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 grid gap-2">
+              {domainRows.map((row) => (
+                <div key={row.domain} className="flex flex-wrap items-center gap-3 rounded-xl border border-border px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-mono text-sm text-foreground">
+                      {row.is_private ? <Lock className="h-3.5 w-3.5 text-amber-600" /> : <LockOpen className="h-3.5 w-3.5 text-emerald-600" />}
+                      @{row.domain}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-muted-foreground">
+                      {row.mailbox_count} 个邮箱 ·{" "}
+                      {row.users.length ? `已授权：${row.users.map((user) => user.username).join("、")}` : "未授权给任何用户"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    {row.is_private ? "私有" : "公开"}
+                    <Switch
+                      checked={row.is_private}
+                      disabled={busy === `private:${row.domain}`}
+                      onChange={() => void toggleDomainPrivate(row.domain, !row.is_private)}
+                    />
+                  </div>
+                </div>
+              ))}
+              {domainRows.length === 0 ? (
+                <div className="py-4 text-center text-xs text-muted-foreground">{domainsQuery.isLoading ? "加载中..." : "没有配置域名（MAIL_DOMAIN）"}</div>
+              ) : null}
             </div>
           </section>
           <div className="h-20" />
@@ -674,6 +899,61 @@ export function AdminPage() {
               </Button>
               <Button className="rounded-xl" disabled={!passwordDraft.trim() || busy === "password"} onClick={() => void handleSavePassword()}>
                 保存
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={clearTargets.length > 0} onOpenChange={(open) => !open && busy !== "clear" && setClearTargets([])}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>清空用户邮件</DialogTitle>
+              <DialogDescription className="break-all">
+                {clearTargets.map((user) => user.username).join("、")} 名下所有邮箱里的邮件会被删除（含原始文件），邮箱本身保留。此操作不可撤销。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-3">
+              <div className="grid gap-1.5">
+                <div className="text-xs font-medium text-muted-foreground">只删除多少天前的（0 = 全部）</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {["0", "1", "7", "30"].map((value) => (
+                    <Button
+                      key={value}
+                      type="button"
+                      size="sm"
+                      variant={clearDays === value ? "default" : "outline"}
+                      className="h-8 rounded-lg"
+                      onClick={() => setClearDays(value)}
+                    >
+                      {value === "0" ? "全部" : `${value} 天前`}
+                    </Button>
+                  ))}
+                  <Input
+                    value={clearDays}
+                    onChange={(event) => setClearDays(event.target.value.replace(/[^\d]/g, ""))}
+                    className="h-8 w-20 rounded-lg text-center tabular-nums"
+                  />
+                </div>
+              </div>
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm text-foreground">
+                只删除验证码邮件
+                <Switch checked={clearOnlyCodes} onChange={() => setClearOnlyCodes((value) => !value)} />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm text-foreground">
+                <span>
+                  连同授权域名下的邮件
+                  <span className="block text-[11px] text-muted-foreground">授权给这些用户的整个域名下所有邮箱的邮件</span>
+                </span>
+                <Switch checked={clearIncludeDomains} onChange={() => setClearIncludeDomains((value) => !value)} />
+              </label>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" className="rounded-xl" disabled={busy === "clear"} onClick={() => setClearTargets([])}>
+                取消
+              </Button>
+              <Button variant="destructive" className="rounded-xl" disabled={busy === "clear"} onClick={() => void handleClearEmails()}>
+                {busy === "clear" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eraser className="h-4 w-4" />}
+                确认清空
               </Button>
             </DialogFooter>
           </DialogContent>

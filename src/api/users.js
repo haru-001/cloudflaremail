@@ -4,7 +4,8 @@
  */
 
 import { hashPassword } from '../utils/common.js';
-import { getJwtPayload, isStrictAdmin, sha256Hex, jsonResponse, errorResponse } from './helpers.js';
+import { getJwtPayload, isStrictAdmin, sha256Hex, jsonResponse, errorResponse, deleteMessagesInBatches } from './helpers.js';
+import { getUserDomains } from '../db/domains.js';
 import { initMockUsers, buildMockMailboxes, MOCK_DOMAINS } from './mock.js';
 import {
   listUsersWithCounts,
@@ -135,6 +136,49 @@ export async function handleUsersApi(request, db, url, path, options) {
   }
   
   // ================= 用户管理接口（仅非演示模式） =================
+  // 批量清空用户邮箱里的邮件（仅严格管理员）
+  // body: { userIds: [1,2], days = 0（只删 N 天前的，0 = 全部）, onlyCodes = false（只删验证码邮件）,
+  //         includeDomains = false（连同授权给他们的整个域名下的邮件一起清） }
+  // 只删邮件和 R2 文件，邮箱本身保留。每次最多约 3000 封，返回 hasMore 时前端继续调用
+  if (!isMock && path === '/api/users/clear-emails' && request.method === 'POST') {
+    if (!isStrictAdmin(request, options)) return errorResponse('Forbidden', 403);
+    let body = {};
+    try { body = await request.json(); } catch (_) { return errorResponse('请求体不是合法 JSON', 400); }
+    const userIds = [...new Set((Array.isArray(body?.userIds) ? body.userIds : []).map(Number).filter((n) => n > 0))].slice(0, 100);
+    if (!userIds.length) return errorResponse('请选择用户', 400);
+    const days = Math.floor(Number(body?.days || 0));
+    if (!Number.isFinite(days) || days < 0 || days > 3650) return errorResponse('days 无效', 400);
+    try {
+      const ph = userIds.map(() => '?').join(',');
+      const parts = [`m.mailbox_id IN (SELECT mailbox_id FROM user_mailboxes WHERE user_id IN (${ph}))`];
+      const binds = [...userIds];
+      if (body?.includeDomains) {
+        parts.push(`m.mailbox_id IN (SELECT id FROM mailboxes WHERE domain IN (SELECT domain FROM user_domains WHERE user_id IN (${ph})))`);
+        binds.push(...userIds);
+      }
+      let where = `(${parts.join(' OR ')})`;
+      if (days > 0) {
+        where += ' AND m.received_at < ?';
+        binds.push(new Date(Date.now() - days * 86400000).toISOString().replace('T', ' ').slice(0, 19));
+      }
+      if (body?.onlyCodes) where += " AND m.verification_code IS NOT NULL AND m.verification_code <> ''";
+      const result = await deleteMessagesInBatches(db, options.r2, where, binds);
+      return Response.json({ success: true, deleted: result.deleted, hasMore: result.hasMore });
+    } catch (e) {
+      console.error('批量清空用户邮件失败:', e);
+      return errorResponse('清空失败: ' + (e?.message || e), 500);
+    }
+  }
+
+  // 用户被授权的域名（严格管理员或本人）
+  if (!isMock && request.method === 'GET' && path.startsWith('/api/users/') && path.endsWith('/domains')) {
+    const id = Number(path.split('/')[3]);
+    if (!id) return errorResponse('无效ID', 400);
+    const self = Number(getJwtPayload(request, options)?.userId || 0);
+    if (!isStrictAdmin(request, options) && self !== id) return errorResponse('Forbidden', 403);
+    return Response.json(await getUserDomains(db, id));
+  }
+
   if (!isMock && path === '/api/users' && request.method === 'GET') {
     if (!isStrictAdmin(request, options)) return errorResponse('Forbidden', 403);
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 100);

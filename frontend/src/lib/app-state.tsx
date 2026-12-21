@@ -14,6 +14,7 @@ import {
   generateMailbox as generateMailboxRequest,
   logoutRequest,
   saveMailboxForward,
+  setOverviewScope,
   toggleMailboxFavorite,
   type ApiSession,
 } from "@/lib/api"
@@ -65,6 +66,20 @@ type AppStateValue = {
   saveForward: () => Promise<void>
   copyMailbox: () => Promise<void>
   logout: () => Promise<void>
+  /** 管理员「总览」：打开后看全站的邮箱和邮件；默认关闭，只看自己名下 */
+  overview: boolean
+  setOverview: (value: boolean) => void
+  /** 刚创建的邮箱立即放进本地列表（批量创建时逐个出现，不用等列表重新拉取） */
+  addLocalMailboxes: (addresses: Array<{ address: string; expiresAt?: string | null }>) => void
+}
+
+const OVERVIEW_KEY = "cfm:admin-overview"
+function readOverview() {
+  try {
+    return localStorage.getItem(OVERVIEW_KEY) === "1"
+  } catch {
+    return false
+  }
 }
 
 const AppStateContext = createContext<AppStateValue | undefined>(undefined)
@@ -122,6 +137,29 @@ export function AppStateProvider({
   const [forwardAddress, setForwardAddress] = useState("")
   const [search, setSearch] = useState("")
 
+  const [overview, setOverviewState] = useState(false)
+  const isAdmin = session?.role === "admin"
+  // 总览只对管理员生效；刷新页面后保持上次的选择
+  const effectiveOverview = isAdmin && overview
+  setOverviewScope(effectiveOverview)
+  useEffect(() => {
+    if (isAdmin) setOverviewState(readOverview())
+  }, [isAdmin])
+
+  const setOverview = (value: boolean) => {
+    try {
+      localStorage.setItem(OVERVIEW_KEY, value ? "1" : "0")
+    } catch {
+      // ignore
+    }
+    setOverviewScope(isAdmin && value)
+    setOverviewState(value)
+    // 范围变了：清掉按旧范围缓存的列表 / 收件 / 统计，重新拉取
+    for (const key of ["mailboxes", "mailboxes-page", "recent-inbox", "unread-counts", "search-inbox", "inbox", "quota"]) {
+      void queryClient.resetQueries({ queryKey: [key] })
+    }
+  }
+
   const domainsQuery = useQuery({
     queryKey: ["domains"],
     queryFn: fetchDomains,
@@ -138,9 +176,12 @@ export function AppStateProvider({
     enabled: session !== null && session.role === "admin",
   })
   const mailboxesQuery = useQuery({
-    queryKey: ["mailboxes"],
+    queryKey: ["mailboxes", effectiveOverview],
     queryFn: fetchMailboxes,
     enabled: session !== null,
+    // 其它标签页 / API 脚本批量创建的邮箱也要及时出现：页面可见时每 30 秒、切回页面时同步一次
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
   })
 
   const refreshSession = async () => {
@@ -253,6 +294,19 @@ export function AppStateProvider({
     return created.email
   }
 
+  const addLocalMailboxes = (items: Array<{ address: string; expiresAt?: string | null }>) => {
+    if (!items.length) return
+    const prepend = (current: MailboxRecord[] = []) => {
+      const known = new Set(current.map((item) => item.address))
+      const fresh = items
+        .filter((item) => !known.has(item.address))
+        .map((item) => ({ ...createLocalMailboxRecord(item.address), expiresAt: item.expiresAt ?? null }))
+      return fresh.length ? [...fresh, ...current] : current
+    }
+    setMailboxes((current) => prepend(current))
+    queryClient.setQueryData<MailboxRecord[]>(["mailboxes", effectiveOverview], (current) => prepend(current ?? []))
+  }
+
   const toggleFavorite = async () => {
     const mailbox = mailboxes.find((item) => item.address === currentMailbox)
     if (!mailbox) {
@@ -326,6 +380,9 @@ export function AppStateProvider({
     saveForward,
     copyMailbox,
     logout,
+    overview: effectiveOverview,
+    setOverview,
+    addLocalMailboxes,
   }
 
   return <AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>

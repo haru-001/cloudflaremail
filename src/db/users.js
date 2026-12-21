@@ -134,7 +134,7 @@ export async function listUsersWithCounts(db, { limit = 50, offset = 0, sort = '
  * @returns {Promise<object>} 分配结果对象
  * @throws {Error} 当邮箱地址无效、用户不存在或达到邮箱上限时抛出异常
  */
-export async function assignMailboxToUser(db, { userId = null, username = null, address, exclusive = false }) {
+export async function assignMailboxToUser(db, { userId = null, username = null, address, exclusive = false, skipQuota = false }) {
   const normalized = String(address || '').trim().toLowerCase();
   if (!normalized) throw new Error('邮箱地址无效');
   // 查询或创建邮箱
@@ -150,9 +150,14 @@ export async function assignMailboxToUser(db, { userId = null, username = null, 
     uid = r.results[0].id;
   }
 
-  // 使用缓存校验上限
-  const quota = await getCachedUserQuota(db, uid);
-  if (quota.used >= quota.limit) throw new Error('已达到邮箱上限');
+  // 校验上限（读库，不用缓存；被授权域名下的邮箱不占配额，skipQuota = true）
+  if (!skipQuota) {
+    const quota = await getCachedUserQuota(db, uid, { fresh: true });
+    if (quota.used >= quota.limit) {
+      const already = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1').bind(uid, mailboxId).first();
+      if (!already) throw new Error('已达到邮箱上限');
+    }
+  }
 
   if (exclusive) {
     // 用户自助创建（/api/create、/api/generate）时，一个邮箱只能被一个用户认领：

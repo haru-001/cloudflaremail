@@ -10,12 +10,12 @@
  * @module server
  */
 
-import { initDatabase, getInitializedDatabase } from './db/index.js';
+import { initDatabase, getInitializedDatabase, getOrCreateMailboxId } from './db/index.js';
 import { createRouter, authMiddleware } from './routes/index.js';
 import { createAssetManager } from './assets/index.js';
 import { extractEmail } from './utils/common.js';
 import { forwardByLocalPart, forwardByMailboxConfig } from './email/forwarder.js';
-import { parseEmailBody, extractVerificationCode } from './email/parser.js';
+import { parseEmailBody, extractVerificationCode, htmlToText } from './email/parser.js';
 import { getForwardTarget } from './db/mailboxes.js';
 import { runScheduledCleanup } from './db/cleanup.js';
 
@@ -95,7 +95,7 @@ export default {
       const headers = message.headers;
       const toHeader = headers.get('to') || headers.get('To') || '';
       const fromHeader = headers.get('from') || headers.get('From') || '';
-      const subject = headers.get('subject') || headers.get('Subject') || '(无主题)';
+      let subject = headers.get('subject') || headers.get('Subject') || '(无主题)';
 
       // 解析收件人地址
       let envelopeTo = '';
@@ -131,6 +131,8 @@ export default {
         const parsed = await parseEmailBody(rawBuffer);
         textContent = parsed.text || '';
         htmlContent = parsed.html || '';
+        // 用解码后的主题：原始头里的 =?UTF-8?B?...?= 既显示成乱码，也会让「主题里的验证码」识别不到
+        if (parsed.subject && parsed.subject.trim()) subject = parsed.subject.trim();
         if (!textContent && !htmlContent) textContent = new TextDecoder().decode(rawBuffer).slice(0, 100000);
       } catch (_) {
         textContent = '';
@@ -166,8 +168,9 @@ export default {
 
       // 生成预览和验证码
       const preview = (() => {
-        const plain = textContent && textContent.trim() ? textContent : (htmlContent || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-        return String(plain || '').slice(0, 120);
+        // HTML 摘要要先去掉 <style>/<script>，否则摘要里全是 CSS（也会干扰前端在摘要上的验证码识别）
+        const plain = textContent && textContent.trim() ? textContent : htmlToText(htmlContent || '');
+        return String(plain || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       })();
       let verificationCode = '';
       try {
@@ -175,19 +178,9 @@ export default {
       } catch (_) { }
 
       // 存储到数据库
-      const resMb = await DB.prepare('SELECT id FROM mailboxes WHERE address = ?').bind(mailbox.toLowerCase()).all();
-      let mailboxId;
-      if (Array.isArray(resMb?.results) && resMb.results.length) {
-        mailboxId = resMb.results[0].id;
-      } else {
-        const [localPartMb, domain] = (mailbox || '').toLowerCase().split('@');
-        if (localPartMb && domain) {
-          await DB.prepare('INSERT INTO mailboxes (address, local_part, domain, password_hash, last_accessed_at) VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)')
-            .bind((mailbox || '').toLowerCase(), localPartMb, domain).run();
-          const created = await DB.prepare('SELECT id FROM mailboxes WHERE address = ?').bind((mailbox || '').toLowerCase()).all();
-          mailboxId = created?.results?.[0]?.id;
-        }
-      }
+      // UPSERT 拿 id：并发收到同一个新地址的多封邮件时不会因为唯一约束失败而丢信
+      let mailboxId = null;
+      try { mailboxId = await getOrCreateMailboxId(DB, (mailbox || '').toLowerCase()); } catch (_) { mailboxId = null; }
       if (!mailboxId) throw new Error('无法解析或创建 mailbox 记录');
 
       // 解析收件人列表

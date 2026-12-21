@@ -97,6 +97,19 @@ type UsersQuery = {
 type MailboxesResponse = ApiMailbox[] | { list?: ApiMailbox[]; total?: number }
 type UsersResponse = ApiUser[] | { list?: ApiUser[]; total?: number }
 
+/**
+ * 管理员「总览」：打开后邮箱列表、全部收件、搜索、未读统计、一键已读、清理都带上 scope=all（全站范围）；
+ * 关闭（默认）时管理员和普通用户一样只看自己名下的邮箱和邮件。由 app-state 设置。
+ */
+let overviewScope = false
+export function setOverviewScope(value: boolean) {
+  overviewScope = value
+}
+function scoped(path: string) {
+  if (!overviewScope) return path
+  return `${path}${path.includes("?") ? "&" : "?"}scope=all`
+}
+
 function withCacheHeaders(init?: RequestInit): RequestInit {
   return {
     credentials: "include",
@@ -186,16 +199,25 @@ function mapEmail(item: ApiEmailListItem, mailbox: string, mode: "inbox" | "sent
 }
 
 /**
- * 验证码以前端新规则为准：
- * - 有完整正文（详情）时只信本地识别结果，旧规则写进库的误判（年份、邮编等）会被纠正；
- * - 只有摘要（列表）时，本地没识别到再用库里的值，并过滤掉明显不像验证码的旧值。
+ * 验证码识别：
+ * - 有完整正文（详情）时以本地识别为准：先用纯文本，纯文本里没有再用 HTML（很多邮件纯文本只有「在浏览器中查看」）；
+ *   旧规则写进库的误判（年份、邮编等）会被纠正。
+ * - 只有摘要（列表）时优先用库里的值：它是收信时按完整正文识别的；摘要只有前 120 个字，
+ *   在被截断的摘要上重新识别可能得到半截验证码（例如把 123456 截成 1234）。
+ *   库里没有值时，只在摘要完整（没被截断）的情况下才用本地识别补一次。
  */
 function resolveVerificationCode(item: ApiEmailListItem) {
-  const fullText = item.content ?? item.text_content ?? (item.html_content ? htmlToText(item.html_content) : "")
-  const local = extractCodeFromText(item.subject, fullText || item.preview)
-  if (fullText) return local || undefined
-  if (local) return local
-  return isStoredCodePlausible(item.verification_code) ? item.verification_code ?? undefined : undefined
+  const plain = item.content ?? item.text_content ?? ""
+  const htmlText = item.html_content ? htmlToText(item.html_content) : ""
+  if (plain || htmlText) {
+    const fromPlain = plain ? extractCodeFromText(item.subject, plain) : ""
+    const local = fromPlain || (htmlText ? extractCodeFromText(item.subject, htmlText) : "")
+    return local || undefined
+  }
+  if (isStoredCodePlausible(item.verification_code)) return item.verification_code ?? undefined
+  const preview = item.preview ?? ""
+  const previewComplete = preview.length < 120
+  return extractCodeFromText(item.subject, previewComplete ? preview : "") || undefined
 }
 
 function mapUser(item: ApiUser): UserRecord {
@@ -292,7 +314,7 @@ export async function fetchQuota() {
 
 export async function fetchMailboxes() {
   try {
-    const data = await requestJson<MailboxesResponse>("/api/mailboxes?limit=200&offset=0")
+    const data = await requestJson<MailboxesResponse>(scoped("/api/mailboxes?limit=1000&offset=0"))
     return normalizeMailboxResponse(data).list.map(mapMailbox)
   } catch (error) {
     // 模拟数据仅用于本地开发；生产环境把真实错误交给 React Query，避免把假邮件当成真实数据展示
@@ -328,7 +350,7 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
   const path = `/api/mailboxes${params.size ? `?${params.toString()}` : ""}`
 
   try {
-    const data = normalizeMailboxResponse(await requestJson<MailboxesResponse>(path))
+    const data = normalizeMailboxResponse(await requestJson<MailboxesResponse>(scoped(path)))
     const currentPage = query.page ?? 1
     const pageSize = query.size ?? (data.list.length || 1)
     return {
@@ -424,7 +446,7 @@ export async function fetchInbox(mailbox: string) {
 /** 全部收件：当前账号名下所有邮箱的最新邮件，每封带收件邮箱地址 */
 export async function fetchRecentInbox(fallbackMailboxes: string[] = [], limit = 60) {
   try {
-    const list = await requestJson<ApiEmailListItem[]>(`/api/emails/recent?limit=${limit}`)
+    const list = await requestJson<ApiEmailListItem[]>(scoped(`/api/emails/recent?limit=${limit}`))
     return list.map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
   } catch (error) {
     if (!import.meta.env.DEV) throw error
@@ -563,20 +585,20 @@ export async function unsubscribeEmail(id: number) {
 /** 跨邮箱搜索（主题 / 发件人 / 摘要 / 验证码 / 收件地址） */
 export async function searchInbox(q: string, limit = 60) {
   const items = await requestJson<ApiEmailListItem[]>(
-    `/api/emails/search?${new URLSearchParams({ q, limit: String(limit) }).toString()}`,
+    scoped(`/api/emails/search?${new URLSearchParams({ q, limit: String(limit) }).toString()}`),
   )
   return (items ?? []).map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
 }
 
 /** 名下每个邮箱的未读数（只含有未读的邮箱） */
 export async function fetchUnreadCounts() {
-  const rows = await requestJson<Array<{ mailbox: string; unread: number }>>("/api/emails/unread-counts")
+  const rows = await requestJson<Array<{ mailbox: string; unread: number }>>(scoped("/api/emails/unread-counts"))
   return new Map((rows ?? []).map((row) => [String(row.mailbox).toLowerCase(), Number(row.unread) || 0]))
 }
 
 /** 一键已读：mailbox 为空时处理名下全部邮箱 */
 export async function markAllRead(mailbox?: string) {
-  return requestJson<{ success: boolean; updated: number }>("/api/emails/mark-read", {
+  return requestJson<{ success: boolean; updated: number }>(scoped("/api/emails/mark-read"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(mailbox ? { mailbox } : {}),
@@ -888,4 +910,98 @@ export async function batchForwardMailboxesByAddress(addresses: string[], forwar
       forward_to: forwardTo,
     }),
   })
+}
+
+/**
+ * 批量清理旧验证码邮件（范围：名下邮箱 + 授权域名；管理员总览时为全站）
+ * mode=delete 删除邮件；mode=clear 只清掉验证码标记、保留邮件。all=true 时不限验证码邮件（清理所有旧邮件）
+ * 后端每次最多处理约 3000 封，这里循环调用直到清完
+ */
+export async function cleanupOldCodes(options: { days: number; mode?: "delete" | "clear"; mailbox?: string; all?: boolean }) {
+  let deleted = 0
+  let cleared = 0
+  for (let round = 0; round < 50; round += 1) {
+    const result = await requestJson<{ success: boolean; deleted: number; cleared: number; hasMore: boolean }>(
+      scoped("/api/emails/cleanup-codes"),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options),
+      },
+    )
+    deleted += result.deleted || 0
+    cleared += result.cleared || 0
+    if (!result.hasMore) break
+  }
+  return { deleted, cleared }
+}
+
+/** 管理员：批量清空指定用户名下邮箱里的邮件（保留邮箱），循环直到清完 */
+export async function clearUsersEmails(payload: { userIds: number[]; days?: number; onlyCodes?: boolean; includeDomains?: boolean }) {
+  let deleted = 0
+  for (let round = 0; round < 100; round += 1) {
+    const result = await requestJson<{ success: boolean; deleted: number; hasMore: boolean }>("/api/users/clear-emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+    deleted += result.deleted || 0
+    if (!result.hasMore) break
+  }
+  return { deleted }
+}
+
+export type DomainOverview = {
+  domain: string
+  is_private: boolean
+  mailbox_count: number
+  users: Array<{ user_id: number; username: string; created_at?: string }>
+}
+
+/** 管理员：所有域名的私有状态和授权情况 */
+export async function fetchDomainOverview() {
+  return requestJson<DomainOverview[]>("/api/admin/domains")
+}
+
+export async function setDomainPrivate(domain: string, isPrivate: boolean) {
+  return requestJson<{ success: boolean }>("/api/admin/domains/private", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ domain, is_private: isPrivate }),
+  })
+}
+
+/** 管理员：把整个根域名授权给用户 / 取消授权 */
+export async function grantUserDomain(username: string, domain: string) {
+  return requestJson<{ success: boolean }>("/api/admin/domains/grant", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, domain }),
+  })
+}
+
+export async function revokeUserDomain(username: string, domain: string) {
+  return requestJson<{ success: boolean }>("/api/admin/domains/revoke", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, domain }),
+  })
+}
+
+/** 当前用户被授权的域名（普通用户在创建页上标出来） */
+export async function fetchDomainDetail() {
+  return requestJson<{ domains: string[]; granted: string[] }>("/api/domains?detail=1")
+}
+
+/** 管理员：在全站邮箱里搜索（分配邮箱用），不受「总览」开关影响 */
+export async function searchAllMailboxes(q: string, size = 50) {
+  const params = new URLSearchParams({ scope: "all", page: "1", size: String(size) })
+  if (q.trim()) params.set("q", q.trim())
+  const data = normalizeMailboxResponse(await requestJson<MailboxesResponse>(`/api/mailboxes?${params.toString()}`))
+  return data.list.map(mapMailbox)
+}
+
+/** 用户被授权的根域名 */
+export async function fetchUserDomains(userId: number) {
+  return requestJson<string[]>(`/api/users/${userId}/domains`)
 }

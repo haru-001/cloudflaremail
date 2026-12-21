@@ -4,6 +4,7 @@
  */
 
 import { sha256Hex } from '../utils/common.js';
+import { getUserDomains } from '../db/domains.js';
 
 /**
  * 从请求中提取 JWT 载荷
@@ -101,11 +102,11 @@ export async function getMailboxAccess(db, request, options = {}, { mailboxId = 
   const ctx = getAuthContext(request, options);
   let mailbox = null;
   if (mailboxId) {
-    mailbox = await db.prepare('SELECT id, address FROM mailboxes WHERE id = ? LIMIT 1').bind(Number(mailboxId)).first();
+    mailbox = await db.prepare('SELECT id, address, domain FROM mailboxes WHERE id = ? LIMIT 1').bind(Number(mailboxId)).first();
   } else {
     const normalized = normalizeEmailAddress(address);
     if (normalized) {
-      mailbox = await db.prepare('SELECT id, address FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).first();
+      mailbox = await db.prepare('SELECT id, address, domain FROM mailboxes WHERE address = ? LIMIT 1').bind(normalized).first();
     }
   }
   if (!mailbox) return { exists: false, allowed: false, mailbox: null };
@@ -120,7 +121,12 @@ export async function getMailboxAccess(db, request, options = {}, { mailboxId = 
   if (ctx.userId) {
     const own = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1')
       .bind(ctx.userId, Number(mailbox.id)).first();
-    return { exists: true, allowed: !!own, mailbox };
+    if (own) return { exists: true, allowed: true, mailbox };
+    // 被授权了整个域名：该域名下的所有邮箱都可访问
+    const domain = String(mailbox.domain || mailbox.address.split('@')[1] || '').toLowerCase();
+    const viaDomain = domain ? await db.prepare('SELECT 1 FROM user_domains WHERE user_id = ? AND domain = ? LIMIT 1')
+      .bind(ctx.userId, domain).first().catch(() => null) : null;
+    return { exists: true, allowed: !!viaDomain, mailbox };
   }
   return { exists: true, allowed: false, mailbox };
 }
@@ -206,4 +212,65 @@ export async function resolveAdminUserId(db, options = {}) {
   await db.prepare("INSERT INTO users (username, role, can_send, mailbox_limit) VALUES (?, 'admin', 1, 9999)").bind(uname).run();
   const again = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').bind(uname).first();
   return Number(again?.id || 0);
+}
+
+/**
+ * 当前请求能看到哪些邮箱的邮件
+ * - 邮箱登录：只有自己这个邮箱
+ * - 管理员：默认只看自己名下的邮箱；带 scope=all（「总览」）时看全站
+ * - 普通用户：名下邮箱 + 被授权域名下的全部邮箱
+ * @returns {Promise<{type:'all'}|{type:'mailbox', mailboxId:number}|{type:'user', uid:number, domains:string[]}|{type:'none'}>}
+ */
+export async function resolveScope(db, request, options = {}, url = null) {
+  const ctx = getAuthContext(request, options);
+  if (options.mailboxOnly || ctx.role === 'mailbox') {
+    return ctx.mailboxId ? { type: 'mailbox', mailboxId: ctx.mailboxId } : { type: 'none' };
+  }
+  const scopeParam = String(url?.searchParams?.get('scope') || '').toLowerCase();
+  if (ctx.isAdmin && (scopeParam === 'all' || scopeParam === 'overview')) return { type: 'all' };
+  let uid = ctx.userId;
+  if (!uid && isStrictAdmin(request, options)) uid = await resolveAdminUserId(db, options);
+  if (!uid) return { type: 'none' };
+  const domains = await getUserDomains(db, uid);
+  return { type: 'user', uid, domains };
+}
+
+/**
+ * 把 scope 转成 SQL 条件（作用在邮件的 mailbox_id 列上）
+ * @param {object} scope - resolveScope 的返回值
+ * @param {string} column - 例如 'm.mailbox_id' 或 'mb.id'
+ * @returns {{sql:string, binds:Array}}
+ */
+export function scopeFilter(scope, column = 'm.mailbox_id') {
+  if (!scope || scope.type === 'none') return { sql: '0', binds: [] };
+  if (scope.type === 'all') return { sql: '1', binds: [] };
+  if (scope.type === 'mailbox') return { sql: `${column} = ?`, binds: [scope.mailboxId] };
+  const parts = [`${column} IN (SELECT mailbox_id FROM user_mailboxes WHERE user_id = ?)`];
+  const binds = [scope.uid];
+  if (scope.domains?.length) {
+    parts.push(`${column} IN (SELECT id FROM mailboxes WHERE domain IN (${scope.domains.map(() => '?').join(',')}))`);
+    binds.push(...scope.domains);
+  }
+  return { sql: `(${parts.join(' OR ')})`, binds };
+}
+
+/**
+ * 分批删除符合条件的邮件（含 R2 文件），避免一次删太多超出 Worker / D1 限制
+ * @returns {Promise<{deleted:number, hasMore:boolean}>}
+ */
+export async function deleteMessagesInBatches(db, r2, where, binds = [], { batchSize = 200, maxBatches = 15 } = {}) {
+  let deleted = 0;
+  for (let i = 0; i < maxBatches; i += 1) {
+    const { results } = await db.prepare(
+      `SELECT m.id, m.r2_object_key FROM messages m WHERE ${where} ORDER BY m.id LIMIT ${batchSize}`
+    ).bind(...binds).all();
+    const rows = results || [];
+    if (!rows.length) return { deleted, hasMore: false };
+    const ids = rows.map((row) => row.id);
+    await db.prepare(`DELETE FROM messages WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
+    await deleteR2Objects(r2, rows.map((row) => row.r2_object_key));
+    deleted += rows.length;
+    if (rows.length < batchSize) return { deleted, hasMore: false };
+  }
+  return { deleted, hasMore: true };
 }

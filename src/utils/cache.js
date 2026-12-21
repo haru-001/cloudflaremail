@@ -6,7 +6,7 @@
 // 缓存过期时间常量（毫秒）
 const CACHE_EXPIRY = {
   MAILBOX_ID: 5 * 60 * 1000,      // 邮箱ID缓存5分钟
-  USER_QUOTA: 60 * 1000,           // 用户配额缓存1分钟
+  USER_QUOTA: 15 * 1000,           // 用户配额缓存15秒（仅用于展示，创建时的校验直接读库）
   SYSTEM_STAT: 5 * 60 * 1000,      // 系统统计缓存5分钟
 };
 
@@ -100,23 +100,35 @@ export function invalidateMailboxCache(address) {
  * @param {number} userId - 用户ID
  * @returns {Promise<object>} 包含 used 和 limit 的对象
  */
-export async function getCachedUserQuota(db, userId) {
+export async function getCachedUserQuota(db, userId, { fresh = false } = {}) {
   if (!userId) return { used: 0, limit: 0 };
   
   const now = Date.now();
   const cached = caches.userQuota.get(userId);
   
-  if (cached && cached.expiry > now) {
+  // fresh：创建邮箱前的配额校验必须读库。缓存只在当前 Worker 实例有效，
+  // 别的实例刚建/删过邮箱时，旧缓存会导致批量创建时误报「已达到邮箱上限」或超额创建
+  if (!fresh && cached && cached.expiry > now) {
     return { used: cached.used, limit: cached.limit };
   }
   
   // 查询数据库
   try {
     const userRes = await db.prepare('SELECT mailbox_limit FROM users WHERE id = ?').bind(userId).all();
-    const limit = userRes?.results?.[0]?.mailbox_limit || 10;
+    const limit = userRes?.results?.[0]?.mailbox_limit ?? 10;
     
-    const countRes = await db.prepare('SELECT COUNT(1) AS c FROM user_mailboxes WHERE user_id = ?').bind(userId).all();
-    const used = countRes?.results?.[0]?.c || 0;
+    // 被授权域名下的邮箱不占配额
+    let used = 0;
+    try {
+      const countRes = await db.prepare(`
+        SELECT COUNT(1) AS c FROM user_mailboxes um JOIN mailboxes m ON m.id = um.mailbox_id
+        WHERE um.user_id = ? AND m.domain NOT IN (SELECT domain FROM user_domains WHERE user_id = ?)
+      `).bind(userId, userId).all();
+      used = countRes?.results?.[0]?.c || 0;
+    } catch (_) {
+      const countRes = await db.prepare('SELECT COUNT(1) AS c FROM user_mailboxes WHERE user_id = ?').bind(userId).all();
+      used = countRes?.results?.[0]?.c || 0;
+    }
     
     caches.userQuota.set(userId, {
       used,

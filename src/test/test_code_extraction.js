@@ -82,6 +82,18 @@ const REAL_WORLD_CASES = [
   ['链接里的数字', { subject: 'Verify your email', text: 'Click https://example.com/v/123456 to verify your email.' }, ''],
   ['礼品卡', { subject: 'You got a gift', text: 'Your gift card code is X7Y9Z2Q1, redeem it at checkout.' }, ''],
   ['新闻通讯', { subject: 'Weekly digest #4521', text: 'Top 10 stories this week. Read 3200 comments.' }, ''],
+
+  // —— 2026-12 修复的误识别 ——
+  ['4 位码恰好像年份', { subject: '', text: 'Your verification code is 2031' }, '2031'],
+  ['中文 4 位码像年份', { subject: '验证码', text: '您的验证码是：1987，5分钟内有效' }, '1987'],
+  ['PIN 4 位', { subject: '', text: 'Your PIN is 2019. Do not share it.' }, '2019'],
+  ['纯文本只有「在浏览器查看」，码在 HTML', { subject: 'Verify your email', text: 'View this email in your browser.', html: '<p>Your verification code is</p><h1>482913</h1>' }, '482913'],
+  ['码前带 #', { subject: '', text: 'Your verification code is #482913' }, '482913'],
+  ['HTML 样式里的颜色值不当码', { subject: '', html: '<style>.a{color:#123456}</style><p>Your code is 739102</p>' }, '739102'],
+  ['不应识别：验证码 + 年月', { subject: '', text: '请勿泄露验证码2026年12月起新规' }, ''],
+  ['不应识别：验证码 + 点钟', { subject: '', text: '验证码 1230点前有效' }, ''],
+  ['不应识别：促销码年份', { subject: '', text: 'Use promo code 2026 for 10% off' }, ''],
+  ['不应识别：code 后跟日期', { subject: '', text: 'Your verification code expires on 2026-12-31.' }, ''],
 ]
 
 let passed = 0;

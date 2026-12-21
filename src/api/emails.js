@@ -3,11 +3,11 @@
  * @module api/emails
  */
 
-import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere } from './helpers.js';
+import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere, getMailboxAccess, resolveScope, scopeFilter, deleteMessagesInBatches } from './helpers.js';
 import { buildMockEmails, buildMockEmailDetail } from './mock.js';
 import { extractEmail } from '../utils/common.js';
 import { getMailboxIdByAddress, getOrCreateMailboxId, recordSentEmail } from '../db/index.js';
-import { parseEmailBody } from '../email/parser.js';
+import { parseEmailBody, extractVerificationCode, htmlToText } from '../email/parser.js';
 
 /**
  * 转成与 received_at（D1 CURRENT_TIMESTAMP）一致的 "YYYY-MM-DD HH:MM:SS" UTC 格式。
@@ -68,6 +68,7 @@ function parseUnsubscribe(headers = []) {
 export async function readMessageBody(db, r2, row) {
   let content = '';
   let html_content = '';
+  let subject = '';
   try {
     if (row.r2_object_key && r2) {
       const obj = await r2.get(row.r2_object_key);
@@ -75,6 +76,7 @@ export async function readMessageBody(db, r2, row) {
         const parsed = await parseEmailBody(await obj.arrayBuffer());
         content = parsed.text || '';
         html_content = parsed.html || '';
+        subject = parsed.subject || '';
       }
     }
   } catch (_) { }
@@ -85,12 +87,34 @@ export async function readMessageBody(db, r2, row) {
       html_content = fr?.html_content || '';
     } catch (_) { }
   }
-  return { content, html_content };
+  return { content, html_content, subject };
+}
+
+/**
+ * 读完整正文后按当前规则重新识别验证码；与库里的值不同就顺手更新（修正旧规则或旧版本的误判/漏判），
+ * 并把旧版本存下的未解码主题（=?UTF-8?B?...?=）换成解码后的主题。
+ * @returns {Promise<{subject:string, verification_code:string|null}>}
+ */
+async function refreshStoredCode(db, row, body) {
+  let subject = row.subject || '';
+  if (body.subject && /=\?[^?]+\?[bq]\?/i.test(subject)) subject = body.subject;
+  let code = row.verification_code || null;
+  if (body.content || body.html_content) {
+    try {
+      code = extractVerificationCode({ subject, text: body.content, html: body.html_content }) || null;
+    } catch (_) { }
+  }
+  if (code !== (row.verification_code || null) || subject !== row.subject) {
+    try {
+      await db.prepare('UPDATE messages SET verification_code = ?, subject = ? WHERE id = ?').bind(code, subject, row.id).run();
+    } catch (_) { }
+  }
+  return { subject, verification_code: code };
 }
 
 function buildPreview(content = '', htmlContent = '') {
-  const plain = String(content || '').trim() || String(htmlContent || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  return plain.slice(0, 120);
+  const plain = String(content || '').trim() || htmlToText(htmlContent || '');
+  return plain.replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
 function buildSampleInboxEntries(mailbox) {
@@ -188,16 +212,6 @@ function buildSampleSentEntries(mailbox) {
  * @returns {Promise<Response|null>} 响应或 null（未匹配）
  */
 /** 当前请求对应的用户 id；根令牌（无 userId）时回落到管理员账号 */
-async function resolveOwnerUserId(db, request, options, ctx) {
-  let uid = ctx.userId;
-  if (!uid && isStrictAdmin(request, options)) {
-    const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
-      .bind(String(options?.adminName || 'admin').toLowerCase()).first();
-    uid = Number(row?.id || 0);
-  }
-  return uid;
-}
-
 export async function handleEmailsApi(request, db, url, path, options) {
   const isMock = !!options.mockOnly;
   const isMailboxOnly = !!options.mailboxOnly;
@@ -307,53 +321,42 @@ export async function handleEmailsApi(request, db, url, path, options) {
       }
       if (!row) return Response.json({ found: false, code: '', email: null });
       const { r2_object_key, ...email } = row;
-      if (withContent) Object.assign(email, await readMessageBody(db, options.r2, row));
+      if (withContent) {
+        const body = await readMessageBody(db, options.r2, row);
+        const fixed = await refreshStoredCode(db, row, body);
+        Object.assign(email, { content: body.content, html_content: body.html_content }, fixed);
+      }
       email.mailbox = normalized;
       email.download = r2_object_key ? `/api/email/${row.id}/download` : '';
-      return Response.json({ found: true, code: row.verification_code || '', email });
+      return Response.json({ found: true, code: email.verification_code || '', email });
     } catch (e) {
       console.error('查询最新邮件失败:', e);
       return errorResponse('查询邮件失败', 500);
     }
   }
 
-  // 聚合收件：当前账号名下所有邮箱的最新邮件（每条带 mailbox 地址），供「全部收件」视图使用
-  // 只读、新增路径，不影响原有接口；范围与 /api/mailboxes 一致（user_mailboxes），邮箱登录只看自己的邮箱
-  // 跨邮箱搜索：在名下所有邮箱里按主题 / 发件人 / 摘要 / 验证码 / 收件地址搜索
+  // 以下聚合接口（搜索 / 未读统计 / 一键已读 / 全部收件 / 清理）的范围由 resolveScope 决定：
+  // 邮箱登录只看自己；普通用户 = 名下邮箱 + 被授权域名；管理员默认只看自己名下，带 scope=all（总览）看全站
+
+  // 跨邮箱搜索：在范围内按主题 / 发件人 / 摘要 / 验证码 / 收件地址搜索
   if (path === '/api/emails/search' && request.method === 'GET') {
     const q = String(url.searchParams.get('q') || '').trim().slice(0, 100);
     const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
     if (!q) return Response.json([]);
     if (isMock) return Response.json([]);
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
-    const where = `(m.subject LIKE ?1 ESCAPE '\\' OR m.sender LIKE ?1 ESCAPE '\\' OR m.preview LIKE ?1 ESCAPE '\\' OR m.verification_code LIKE ?1 ESCAPE '\\' OR mb.address LIKE ?1 ESCAPE '\\')`;
+    const where = `(m.subject LIKE ? ESCAPE '\\' OR m.sender LIKE ? ESCAPE '\\' OR m.preview LIKE ? ESCAPE '\\' OR m.verification_code LIKE ? ESCAPE '\\' OR mb.address LIKE ? ESCAPE '\\')`;
     try {
-      const ctx = getAuthContext(request, options);
-      if (isMailboxOnly) {
-        if (!ctx.mailboxId) return Response.json([]);
-        const { results } = await db.prepare(`
-          SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
-          FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
-          WHERE m.mailbox_id = ?2 AND ${where}
-          ORDER BY m.received_at DESC LIMIT ?3
-        `).bind(like, ctx.mailboxId, limit).all();
-        return Response.json(results || []);
-      }
-      let uid = ctx.userId;
-      if (!uid && isStrictAdmin(request, options)) {
-        const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
-          .bind(String(options?.adminName || 'admin').toLowerCase()).first();
-        uid = Number(row?.id || 0);
-      }
-      if (!uid) return Response.json([]);
+      const scope = await resolveScope(db, request, options, url);
+      const filter = scopeFilter(scope, 'm.mailbox_id');
+      const timeCond = isMailboxOnly ? ' AND m.received_at >= ?' : '';
+      const timeBind = isMailboxOnly ? [toSqlTime(Date.now() - 24 * 60 * 60 * 1000)] : [];
       const { results } = await db.prepare(`
         SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
-        FROM user_mailboxes um
-        JOIN messages m ON m.mailbox_id = um.mailbox_id
-        JOIN mailboxes mb ON mb.id = um.mailbox_id
-        WHERE um.user_id = ?2 AND ${where}
-        ORDER BY m.received_at DESC LIMIT ?3
-      `).bind(like, uid, limit).all();
+        FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+        WHERE ${filter.sql} AND ${where}${timeCond}
+        ORDER BY m.received_at DESC LIMIT ?
+      `).bind(...filter.binds, like, like, like, like, like, ...timeBind, limit).all();
       return Response.json(results || []);
     } catch (e) {
       console.error('搜索邮件失败:', e);
@@ -361,32 +364,20 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
   }
 
-  // 未读统计：名下每个邮箱的未读数（只返回有未读的邮箱）
+  // 未读统计：范围内每个邮箱的未读数（只返回有未读的邮箱）
   if (path === '/api/emails/unread-counts' && request.method === 'GET') {
     if (isMock) return Response.json([{ mailbox: 'demo@example.com', unread: 2 }]);
     try {
-      const ctx = getAuthContext(request, options);
-      if (isMailboxOnly) {
-        if (!ctx.mailboxId) return Response.json([]);
-        const row = await db.prepare(`
-          SELECT mb.address AS mailbox, COUNT(m.id) AS unread
-          FROM mailboxes mb JOIN messages m ON m.mailbox_id = mb.id
-          WHERE mb.id = ? AND m.is_read = 0
-          GROUP BY mb.address
-        `).bind(ctx.mailboxId).first();
-        return Response.json(row ? [row] : []);
-      }
-      const uid = await resolveOwnerUserId(db, request, options, ctx);
-      if (!uid) return Response.json([]);
+      const scope = await resolveScope(db, request, options, url);
+      const filter = scopeFilter(scope, 'm.mailbox_id');
       const { results } = await db.prepare(`
         SELECT mb.address AS mailbox, COUNT(m.id) AS unread
-        FROM user_mailboxes um
-        JOIN messages m ON m.mailbox_id = um.mailbox_id
-        JOIN mailboxes mb ON mb.id = um.mailbox_id
-        WHERE um.user_id = ? AND m.is_read = 0
+        FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+        WHERE ${filter.sql} AND m.is_read = 0
         GROUP BY mb.address
         ORDER BY unread DESC
-      `).bind(uid).all();
+        LIMIT 1000
+      `).bind(...filter.binds).all();
       return Response.json(results || []);
     } catch (e) {
       console.error('统计未读失败:', e);
@@ -394,36 +385,23 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
   }
 
-  // 一键已读：body.mailbox 为空时把名下所有邮箱标为已读，否则只处理这个邮箱
+  // 一键已读：body.mailbox 为空时把范围内所有邮箱标为已读，否则只处理这个邮箱
   if (path === '/api/emails/mark-read' && request.method === 'POST') {
     if (isMock) return Response.json({ success: true, updated: 0 });
     try {
       let body = {};
       try { body = await request.json(); } catch (_) { body = {}; }
       const address = String(body?.mailbox || '').trim().toLowerCase();
-      const ctx = getAuthContext(request, options);
-      if (isMailboxOnly) {
-        if (!ctx.mailboxId) return errorResponse('无权访问', 403);
-        const r = await db.prepare('UPDATE messages SET is_read = 1 WHERE mailbox_id = ? AND is_read = 0')
-          .bind(ctx.mailboxId).run();
+      if (address) {
+        const access = await getMailboxAccess(db, request, options, { address });
+        if (!access.exists) return Response.json({ success: true, updated: 0 });
+        if (!access.allowed) return errorResponse('无权访问此邮箱', 403);
+        const r = await db.prepare('UPDATE messages SET is_read = 1 WHERE mailbox_id = ? AND is_read = 0').bind(access.mailbox.id).run();
         return Response.json({ success: true, updated: r?.meta?.changes || 0 });
       }
-      const uid = await resolveOwnerUserId(db, request, options, ctx);
-      if (!uid) return Response.json({ success: true, updated: 0 });
-      let r;
-      if (address) {
-        const owned = await db.prepare(`
-          SELECT um.mailbox_id AS id FROM user_mailboxes um JOIN mailboxes mb ON mb.id = um.mailbox_id
-          WHERE um.user_id = ? AND mb.address = ? LIMIT 1
-        `).bind(uid, address).first();
-        if (!owned) return errorResponse('无权访问此邮箱', 403);
-        r = await db.prepare('UPDATE messages SET is_read = 1 WHERE mailbox_id = ? AND is_read = 0').bind(owned.id).run();
-      } else {
-        r = await db.prepare(`
-          UPDATE messages SET is_read = 1
-          WHERE is_read = 0 AND mailbox_id IN (SELECT mailbox_id FROM user_mailboxes WHERE user_id = ?)
-        `).bind(uid).run();
-      }
+      const scope = await resolveScope(db, request, options, url);
+      const filter = scopeFilter(scope, 'mailbox_id');
+      const r = await db.prepare(`UPDATE messages SET is_read = 1 WHERE is_read = 0 AND ${filter.sql}`).bind(...filter.binds).run();
       return Response.json({ success: true, updated: r?.meta?.changes || 0 });
     } catch (e) {
       console.error('一键已读失败:', e);
@@ -431,45 +409,66 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
   }
 
+  // 聚合收件：范围内所有邮箱的最新邮件（每条带 mailbox 地址），供「全部」视图使用
   if (path === '/api/emails/recent' && request.method === 'GET') {
-    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
+    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 200));
     if (isMock) {
       return Response.json(buildMockEmails(6).map((item) => ({ ...item, mailbox: 'demo@example.com' })));
     }
     try {
-      const ctx = getAuthContext(request, options);
-      if (isMailboxOnly) {
-        if (!ctx.mailboxId) return Response.json([]);
-        const twentyFourHoursAgo = toSqlTime(Date.now() - 24 * 60 * 60 * 1000);
-        const { results } = await db.prepare(`
-          SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
-          FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
-          WHERE m.mailbox_id = ? AND m.received_at >= ?
-          ORDER BY m.received_at DESC
-          LIMIT ?
-        `).bind(ctx.mailboxId, twentyFourHoursAgo, limit).all();
-        return Response.json(results || []);
-      }
-      let uid = ctx.userId;
-      if (!uid && isStrictAdmin(request, options)) {
-        const row = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1')
-          .bind(String(options?.adminName || 'admin').toLowerCase()).first();
-        uid = Number(row?.id || 0);
-      }
-      if (!uid) return Response.json([]);
+      const scope = await resolveScope(db, request, options, url);
+      const filter = scopeFilter(scope, 'm.mailbox_id');
+      const timeCond = isMailboxOnly ? ' AND m.received_at >= ?' : '';
+      const timeBind = isMailboxOnly ? [toSqlTime(Date.now() - 24 * 60 * 60 * 1000)] : [];
       const { results } = await db.prepare(`
         SELECT m.id, m.sender, m.subject, m.received_at, m.is_read, m.preview, m.verification_code, mb.address AS mailbox
-        FROM user_mailboxes um
-        JOIN messages m ON m.mailbox_id = um.mailbox_id
-        JOIN mailboxes mb ON mb.id = um.mailbox_id
-        WHERE um.user_id = ?
-        ORDER BY m.received_at DESC
+        FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+        WHERE ${filter.sql}${timeCond}
+        ORDER BY m.received_at DESC, m.id DESC
         LIMIT ?
-      `).bind(uid, limit).all();
+      `).bind(...filter.binds, ...timeBind, limit).all();
       return Response.json(results || []);
     } catch (e) {
       console.error('查询聚合收件失败:', e);
       return errorResponse('查询邮件失败', 500);
+    }
+  }
+
+  // 批量清理旧验证码：删除（或只清掉验证码标记）范围内 N 天前收到的、识别出验证码的邮件
+  // body: { days = 7, mode = 'delete' | 'clear', mailbox?: 只清理这个邮箱, all?: true 时不限验证码邮件（清理所有旧邮件） }
+  // 每次最多处理约 3000 封，返回 hasMore 时前端会继续调用
+  if (path === '/api/emails/cleanup-codes' && request.method === 'POST') {
+    if (isMock) return errorResponse('演示模式不可操作', 403);
+    try {
+      let body = {};
+      try { body = await request.json(); } catch (_) { body = {}; }
+      const days = Math.floor(Number(body?.days ?? 7));
+      if (!Number.isFinite(days) || days < 0 || days > 3650) return errorResponse('days 无效（0 ~ 3650）', 400);
+      const mode = body?.mode === 'clear' ? 'clear' : 'delete';
+      const onlyCodes = body?.all !== true;
+      const threshold = toSqlTime(Date.now() - days * 24 * 3600 * 1000);
+      let filter;
+      const address = String(body?.mailbox || '').trim().toLowerCase();
+      if (address) {
+        const access = await getMailboxAccess(db, request, options, { address });
+        if (!access.exists) return Response.json({ success: true, deleted: 0, cleared: 0, hasMore: false });
+        if (!access.allowed) return errorResponse('无权访问此邮箱', 403);
+        filter = { sql: 'm.mailbox_id = ?', binds: [access.mailbox.id] };
+      } else {
+        filter = scopeFilter(await resolveScope(db, request, options, url), 'm.mailbox_id');
+      }
+      const codeCond = onlyCodes ? " AND m.verification_code IS NOT NULL AND m.verification_code <> ''" : '';
+      const where = `${filter.sql} AND m.received_at < ?${codeCond}`;
+      const binds = [...filter.binds, threshold];
+      if (mode === 'clear') {
+        const r = await db.prepare(`UPDATE messages SET verification_code = NULL WHERE id IN (SELECT m.id FROM messages m WHERE ${where})`).bind(...binds).run();
+        return Response.json({ success: true, deleted: 0, cleared: r?.meta?.changes || 0, hasMore: false });
+      }
+      const result = await deleteMessagesInBatches(db, options.r2, where, binds);
+      return Response.json({ success: true, deleted: result.deleted, cleared: 0, hasMore: result.hasMore });
+    } catch (e) {
+      console.error('清理验证码邮件失败:', e);
+      return errorResponse('清理失败', 500);
     }
   }
 
@@ -695,9 +694,10 @@ export async function handleEmailsApi(request, db, url, path, options) {
       }
       await db.prepare(`UPDATE messages SET is_read = 1 WHERE id = ?`).bind(emailId).run();
       const row = results[0];
-      const { content, html_content } = await readMessageBody(db, r2, row);
+      const body = await readMessageBody(db, r2, row);
+      const fixed = await refreshStoredCode(db, row, body);
 
-      return Response.json({ ...row, content, html_content, download: row.r2_object_key ? `/api/email/${emailId}/download` : '' });
+      return Response.json({ ...row, ...fixed, content: body.content, html_content: body.html_content, download: row.r2_object_key ? `/api/email/${emailId}/download` : '' });
     } catch (e) {
       const { results } = await db.prepare(`
         SELECT id, sender, subject, content, html_content, received_at, is_read

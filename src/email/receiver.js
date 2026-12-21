@@ -5,7 +5,7 @@
 
 import { extractEmail } from '../utils/common.js';
 import { getOrCreateMailboxId } from '../db/index.js';
-import { parseEmailBody, extractVerificationCode } from './parser.js';
+import { extractVerificationCode, htmlToText } from './parser.js';
 
 /**
  * 处理通过 HTTP 接收的邮件
@@ -86,7 +86,7 @@ export async function handleEmailReceive(request, db, env) {
       }
     } catch (_) { objectKey = ''; }
 
-    const previewBase = (text || html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const previewBase = (text.trim() ? text : htmlToText(html)).replace(/\s+/g, ' ').trim();
     const preview = String(previewBase || '').slice(0, 120);
     let verificationCode = '';
     try {

@@ -4,6 +4,7 @@
  */
 
 import { clearExpiredCache } from '../utils/cache.js';
+import { ensureDomainTables } from './domains.js';
 
 // 初始化状态标志（全局共享，Worker 生命周期内有效）
 let _isFirstInit = true;
@@ -47,6 +48,7 @@ async function performFirstTimeSetup(db) {
     // 所有5个必要表都存在，执行字段迁移
     await migrateMailboxesFields(db);
     await migrateMessagesFields(db);
+    await ensureDomainTables(db);
     return;
   } catch (e) {
     // 有表不存在，继续初始化
@@ -62,6 +64,7 @@ async function performFirstTimeSetup(db) {
   
   // 创建索引
   await createIndexes(db);
+  await ensureDomainTables(db);
 }
 
 /**
@@ -232,4 +235,5 @@ export async function setupDatabase(db) {
   
   // 创建所有索引
   await createIndexes(db);
+  await ensureDomainTables(db);
 }
