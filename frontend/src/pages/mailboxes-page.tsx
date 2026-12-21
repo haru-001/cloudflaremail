@@ -520,7 +520,7 @@ export function MailboxesPage() {
                 {canCreate ? (
                   <Button size="sm" variant="outline" className="rounded-xl" onClick={() => setCleanupOpen(true)}>
                     <Eraser className="h-4 w-4" />
-                    清理旧验证码
+                    批量清理
                   </Button>
                 ) : null}
                 {canCreate ? (

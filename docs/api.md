@@ -814,35 +814,36 @@ curl "https://your.domain/api/session?admin_token=<JWT_TOKEN>"
 
 普通用户的范围 = 名下邮箱 + 被授权域名下的全部邮箱。
 
-### POST /api/emails/cleanup-codes
+### POST /api/emails/cleanup
 
-批量清理旧验证码邮件。
+批量清理邮件 / 验证码（旧路径 `/api/emails/cleanup-codes` 仍可用）。
 
 ```json
-{ "days": 7, "mode": "delete", "mailbox": "可选，只清这个邮箱", "all": false }
+{ "days": 7, "target": "codes", "mode": "delete", "mailbox": "可选", "preview": true }
 ```
 
-- `days`：清理多少天前收到的（默认 7）
-- `mode`：`delete` 删除邮件（含 R2 原始文件）；`clear` 只清掉验证码标记，邮件保留
-- `all: true`：不限验证码邮件，删除这段时间之前的所有邮件
+- `days`：清理多少天前收到的，0 = 不限时间
+- `target`：`codes` 只处理验证码邮件；`all` 所有邮件
+- `mode`：`delete` 删除（含 R2 原始文件）；`clear` 只清验证码标记（仅 `target=codes`）
+- `preview: true`：只预览，返回 `{ total, accountCount, accountMails: [{id, subject, sender, mailbox, received_at, reason}], truncated }`
+- 执行时 `keepAccount` 默认 true：跳过包含账号信息的邮件；`alsoDeleteIds` 里的 id 照删
+- 返回 `{ deleted, cleared, kept, hasMore, cursor }`，`hasMore` 时带上 `cursor` 再调一次
 
-返回 `{ success, deleted, cleared, hasMore }`。每次最多处理约 3000 封，`hasMore: true` 时再调一次。
-
-也可以设置环境变量 `CODE_RETENTION_DAYS=7`，由每小时的定时任务自动删除 7 天前的验证码邮件。
+设置 `CODE_RETENTION_DAYS=7` 可由定时任务自动删除 7 天前的验证码邮件（同样跳过账号信息邮件）。
 
 ### POST /api/users/clear-emails（严格管理员）
 
 批量清空用户名下邮箱里的邮件，邮箱本身保留。
 
 ```json
-{ "userIds": [2, 3], "days": 0, "onlyCodes": false, "includeDomains": false }
+{ "userIds": [2, 3], "days": 0, "onlyCodes": false, "includeDomains": false, "preview": true }
 ```
 
 - `days`：只删 N 天前的，0 = 全部
 - `onlyCodes`：只删验证码邮件
 - `includeDomains`：连同授权给这些用户的整个域名下的邮件
 
-返回 `{ success, deleted, hasMore }`。
+`preview` / `keepAccount` / `alsoDeleteIds` / `cursor` 与 `/api/emails/cleanup` 相同，账号信息邮件默认保留。
 
 ### 根域名授权（严格管理员）
 

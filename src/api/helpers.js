@@ -5,6 +5,7 @@
 
 import { sha256Hex } from '../utils/common.js';
 import { getUserDomains } from '../db/domains.js';
+import { detectAccountInfo } from '../email/accountDetector.js';
 
 /**
  * 从请求中提取 JWT 载荷
@@ -273,4 +274,82 @@ export async function deleteMessagesInBatches(db, r2, where, binds = [], { batch
     if (rows.length < batchSize) return { deleted, hasMore: false };
   }
   return { deleted, hasMore: true };
+}
+
+/** 一封邮件的账号信息提示：收信时存的 account_hint 优先；旧邮件（NULL）用主题 + 摘要现算 */
+function accountHintOf(row) {
+  if (row.account_hint !== null && row.account_hint !== undefined) return String(row.account_hint || '');
+  return detectAccountInfo({ subject: row.subject, preview: row.preview, sender: row.sender });
+}
+
+/**
+ * 批量清理邮件（预览 + 执行），清理前识别「包含账号信息」的邮件
+ *
+ * 预览（preview = true）：返回要删的总数，以及其中像账号信息的邮件（最多列 200 封）
+ * 执行：默认跳过账号信息邮件（keepAccount = true），alsoDeleteIds 里的除外（用户在预览里确认要删的）；
+ *       按 id 游标分批删除，每次最多约 3000 封，hasMore 时带上返回的 cursor 再调一次
+ * @param {string} where - 作用在 messages m 上的条件
+ */
+export async function cleanupMessages(db, r2, where, binds = [], {
+  preview = false,
+  keepAccount = true,
+  alsoDeleteIds = [],
+  cursor = 0,
+} = {}) {
+  const batchSize = 200;
+  if (preview) {
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS c FROM messages m WHERE ${where}`).bind(...binds).first();
+    const total = Number(totalRow?.c || 0);
+    const accountMails = [];
+    let accountCount = 0;
+    let scanned = 0;
+    let last = 0;
+    // 预览最多扫 6000 封，够绝大多数清理；超出时 truncated = true，执行时仍会逐封判断、默认跳过
+    while (scanned < 6000) {
+      const { results } = await db.prepare(`
+        SELECT m.id, m.subject, m.sender, m.preview, m.account_hint, m.received_at, mb.address AS mailbox
+        FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+        WHERE ${where} AND m.id > ? ORDER BY m.id LIMIT 500
+      `).bind(...binds, last).all();
+      const rows = results || [];
+      if (!rows.length) break;
+      for (const row of rows) {
+        const hint = accountHintOf(row);
+        if (!hint) continue;
+        accountCount += 1;
+        if (accountMails.length < 200) {
+          accountMails.push({ id: row.id, subject: row.subject, sender: row.sender, mailbox: row.mailbox, received_at: row.received_at, reason: hint });
+        }
+      }
+      scanned += rows.length;
+      last = rows[rows.length - 1].id;
+      if (rows.length < 500) break;
+    }
+    accountMails.sort((a, b) => String(b.received_at).localeCompare(String(a.received_at)));
+    return { total, accountCount, accountMails, truncated: scanned < total };
+  }
+
+  const allow = new Set((alsoDeleteIds || []).map(Number));
+  let deleted = 0;
+  let kept = 0;
+  let last = Math.max(0, Number(cursor) || 0);
+  for (let i = 0; i < 15; i += 1) {
+    const { results } = await db.prepare(`
+      SELECT m.id, m.r2_object_key, m.subject, m.sender, m.preview, m.account_hint
+      FROM messages m WHERE ${where} AND m.id > ? ORDER BY m.id LIMIT ${batchSize}
+    `).bind(...binds, last).all();
+    const rows = results || [];
+    if (!rows.length) return { deleted, kept, cursor: last, hasMore: false };
+    last = rows[rows.length - 1].id;
+    const toDelete = rows.filter((row) => !keepAccount || allow.has(Number(row.id)) || !accountHintOf(row));
+    kept += rows.length - toDelete.length;
+    if (toDelete.length) {
+      const ids = toDelete.map((row) => row.id);
+      await db.prepare(`DELETE FROM messages WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
+      await deleteR2Objects(r2, toDelete.map((row) => row.r2_object_key));
+      deleted += toDelete.length;
+    }
+    if (rows.length < batchSize) return { deleted, kept, cursor: last, hasMore: false };
+  }
+  return { deleted, kept, cursor: last, hasMore: true };
 }

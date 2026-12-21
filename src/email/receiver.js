@@ -6,6 +6,7 @@
 import { extractEmail } from '../utils/common.js';
 import { getOrCreateMailboxId } from '../db/index.js';
 import { extractVerificationCode, htmlToText } from './parser.js';
+import { detectAccountInfo } from './accountDetector.js';
 
 /**
  * 处理通过 HTTP 接收的邮件
@@ -94,8 +95,8 @@ export async function handleEmailReceive(request, db, env) {
     } catch (_) { }
 
     await db.prepare(`
-      INSERT INTO messages (mailbox_id, sender, to_addrs, subject, verification_code, preview, r2_bucket, r2_object_key)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (mailbox_id, sender, to_addrs, subject, verification_code, preview, account_hint, r2_bucket, r2_object_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       mailboxId,
       sender,
@@ -103,6 +104,7 @@ export async function handleEmailReceive(request, db, env) {
       subject || '(无主题)',
       verificationCode || null,
       preview || null,
+      detectAccountInfo({ subject, text: text.trim() ? text : htmlToText(html) }),
       'mail-eml',
       objectKey || ''
     ).run();

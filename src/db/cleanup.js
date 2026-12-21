@@ -8,7 +8,7 @@
  * @module db/cleanup
  */
 
-import { deleteR2Objects } from '../api/helpers.js';
+import { deleteR2Objects, cleanupMessages } from '../api/helpers.js';
 
 /**
  * 过期邮箱的宽限小时数：过期后保留这么久可续期，之后清空全部数据
@@ -66,13 +66,13 @@ export async function runScheduledCleanup(db, env) {
   // 1.5) 按 CODE_RETENTION_DAYS 删除识别出验证码的旧邮件（验证码过几分钟就失效，留着没用）；未配置或为 0 时不删除
   const codeDays = Math.floor(Number(env.CODE_RETENTION_DAYS || 0));
   if (codeDays > 0) {
+    // 包含账号信息的验证码邮件（注册成功、带初始密码等）自动清理时跳过，只能手动确认后删除
     const threshold = toSqlTime(Date.now() - codeDays * 24 * 3600 * 1000);
-    for (let i = 0; i < MAX_BATCHES; i += 1) {
-      const n = await deleteMessageBatch(db, r2, "received_at < ? AND verification_code IS NOT NULL AND verification_code <> ''", [threshold]);
-      stats.messages += n;
-      stats.codeMessages = (stats.codeMessages || 0) + n;
-      if (n < BATCH_SIZE) break;
-    }
+    const result = await cleanupMessages(db, r2,
+      "m.received_at < ? AND m.verification_code IS NOT NULL AND m.verification_code <> ''", [threshold], { keepAccount: true });
+    stats.messages += result.deleted;
+    stats.codeMessages = result.deleted;
+    stats.keptAccountMessages = result.kept;
   }
 
   // 2) 回收过期超过宽限期的邮箱（expires_at 由创建/续期时写入，ISO 格式）

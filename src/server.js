@@ -17,6 +17,7 @@ import { extractEmail } from './utils/common.js';
 import { forwardByLocalPart, forwardByMailboxConfig } from './email/forwarder.js';
 import { parseEmailBody, extractVerificationCode, htmlToText } from './email/parser.js';
 import { getForwardTarget } from './db/mailboxes.js';
+import { detectAccountInfo } from './email/accountDetector.js';
 import { runScheduledCleanup } from './db/cleanup.js';
 
 // 路由器在模块级别只构建一次，Worker 实例内所有请求复用（原先每个请求都会重新注册全部路由）
@@ -176,6 +177,11 @@ export default {
       try {
         verificationCode = extractVerificationCode({ subject, text: textContent, html: htmlContent });
       } catch (_) { }
+      // 账号信息提示：批量清理时提醒用户别把它删了
+      let accountHint = '';
+      try {
+        accountHint = detectAccountInfo({ subject, text: textContent && textContent.trim() ? textContent : htmlToText(htmlContent || '') });
+      } catch (_) { }
 
       // 存储到数据库
       // UPSERT 拿 id：并发收到同一个新地址的多封邮件时不会因为唯一约束失败而丢信
@@ -200,8 +206,8 @@ export default {
 
       // 插入消息记录
       await DB.prepare(`
-        INSERT INTO messages (mailbox_id, sender, to_addrs, subject, verification_code, preview, content, html_content, r2_bucket, r2_object_key)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (mailbox_id, sender, to_addrs, subject, verification_code, preview, account_hint, content, html_content, r2_bucket, r2_object_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         mailboxId,
         sender,
@@ -209,6 +215,7 @@ export default {
         subject || '(无主题)',
         verificationCode || null,
         preview || null,
+        accountHint,
         // 完整正文已在 R2（详情接口优先从 R2 解析），D1 只在 R2 写入失败时兜底保存，避免同一封邮件存两份撑满 D1
         storedInR2 ? null : (textContent || null),
         storedInR2 ? null : (htmlContent || null),

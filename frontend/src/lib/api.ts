@@ -912,43 +912,97 @@ export async function batchForwardMailboxesByAddress(addresses: string[], forwar
   })
 }
 
+export type AccountMail = {
+  id: number
+  subject: string
+  sender: string
+  mailbox: string
+  received_at: string
+  /** 为什么像账号信息：「密码」「API Key / 密钥」「注册 / 开通成功」等 */
+  reason: string
+}
+
+export type CleanupPreview = {
+  total: number
+  accountCount: number
+  accountMails: AccountMail[]
+  truncated?: boolean
+}
+
+export type CleanupOptions = {
+  /** 清理多少天前的，0 = 不限时间 */
+  days: number
+  /** codes 只处理验证码邮件；all 所有邮件 */
+  target: "codes" | "all"
+  /** delete 删除邮件；clear 只清掉验证码标记（仅 target=codes） */
+  mode?: "delete" | "clear"
+  mailbox?: string
+}
+
+/** 批量清理预览：要删多少封，其中哪些像账号信息（范围：名下邮箱 + 授权域名；管理员总览时为全站） */
+export async function previewCleanup(options: CleanupOptions) {
+  return requestJson<CleanupPreview>(scoped("/api/emails/cleanup"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...options, preview: true }),
+  })
+}
+
 /**
- * 批量清理旧验证码邮件（范围：名下邮箱 + 授权域名；管理员总览时为全站）
- * mode=delete 删除邮件；mode=clear 只清掉验证码标记、保留邮件。all=true 时不限验证码邮件（清理所有旧邮件）
- * 后端每次最多处理约 3000 封，这里循环调用直到清完
+ * 执行批量清理：账号信息邮件默认保留，alsoDeleteIds 里的是用户确认要删的。
+ * 后端每次最多处理约 3000 封，这里带着游标循环调用直到清完
  */
-export async function cleanupOldCodes(options: { days: number; mode?: "delete" | "clear"; mailbox?: string; all?: boolean }) {
+export async function runCleanup(options: CleanupOptions & { alsoDeleteIds?: number[] }) {
   let deleted = 0
   let cleared = 0
-  for (let round = 0; round < 50; round += 1) {
-    const result = await requestJson<{ success: boolean; deleted: number; cleared: number; hasMore: boolean }>(
-      scoped("/api/emails/cleanup-codes"),
+  let kept = 0
+  let cursor = 0
+  for (let round = 0; round < 100; round += 1) {
+    const result = await requestJson<{ deleted: number; cleared: number; kept: number; hasMore: boolean; cursor?: number }>(
+      scoped("/api/emails/cleanup"),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(options),
+        body: JSON.stringify({ ...options, keepAccount: true, cursor }),
       },
     )
     deleted += result.deleted || 0
     cleared += result.cleared || 0
+    kept += result.kept || 0
     if (!result.hasMore) break
+    cursor = result.cursor ?? cursor
   }
-  return { deleted, cleared }
+  return { deleted, cleared, kept }
 }
 
-/** 管理员：批量清空指定用户名下邮箱里的邮件（保留邮箱），循环直到清完 */
-export async function clearUsersEmails(payload: { userIds: number[]; days?: number; onlyCodes?: boolean; includeDomains?: boolean }) {
+export type ClearUsersOptions = { userIds: number[]; days?: number; onlyCodes?: boolean; includeDomains?: boolean }
+
+/** 管理员：清空用户邮件前的预览（总数 + 账号信息邮件） */
+export async function previewClearUsersEmails(payload: ClearUsersOptions) {
+  return requestJson<CleanupPreview>("/api/users/clear-emails", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, preview: true }),
+  })
+}
+
+/** 管理员：批量清空指定用户名下邮箱里的邮件（保留邮箱；账号信息邮件默认保留），循环直到清完 */
+export async function clearUsersEmails(payload: ClearUsersOptions & { alsoDeleteIds?: number[] }) {
   let deleted = 0
+  let kept = 0
+  let cursor = 0
   for (let round = 0; round < 100; round += 1) {
-    const result = await requestJson<{ success: boolean; deleted: number; hasMore: boolean }>("/api/users/clear-emails", {
+    const result = await requestJson<{ deleted: number; kept: number; hasMore: boolean; cursor?: number }>("/api/users/clear-emails", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, keepAccount: true, cursor }),
     })
     deleted += result.deleted || 0
+    kept += result.kept || 0
     if (!result.hasMore) break
+    cursor = result.cursor ?? cursor
   }
-  return { deleted }
+  return { deleted, kept }
 }
 
 export type DomainOverview = {

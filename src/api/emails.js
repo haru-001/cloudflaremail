@@ -3,7 +3,7 @@
  * @module api/emails
  */
 
-import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere, getMailboxAccess, resolveScope, scopeFilter, deleteMessagesInBatches } from './helpers.js';
+import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere, getMailboxAccess, resolveScope, scopeFilter, cleanupMessages } from './helpers.js';
 import { buildMockEmails, buildMockEmailDetail } from './mock.js';
 import { extractEmail } from '../utils/common.js';
 import { getMailboxIdByAddress, getOrCreateMailboxId, recordSentEmail } from '../db/index.js';
@@ -434,40 +434,62 @@ export async function handleEmailsApi(request, db, url, path, options) {
     }
   }
 
-  // 批量清理旧验证码：删除（或只清掉验证码标记）范围内 N 天前收到的、识别出验证码的邮件
-  // body: { days = 7, mode = 'delete' | 'clear', mailbox?: 只清理这个邮箱, all?: true 时不限验证码邮件（清理所有旧邮件） }
-  // 每次最多处理约 3000 封，返回 hasMore 时前端会继续调用
-  if (path === '/api/emails/cleanup-codes' && request.method === 'POST') {
+  // 批量清理邮件 / 验证码（/api/emails/cleanup，旧路径 /api/emails/cleanup-codes 保留兼容）
+  // body: {
+  //   days = 7          清理 N 天前收到的（0 = 不限时间）
+  //   target = 'codes'  'codes' 只处理识别出验证码的邮件；'all' 所有邮件
+  //   mode = 'delete'   'delete' 删除邮件（含 R2 原始文件）；'clear' 只清掉验证码标记、保留邮件（仅 target=codes）
+  //   mailbox?          只清理这个邮箱
+  //   preview?          true 时只预览：返回总数和其中「包含账号信息」的邮件，不删除
+  //   keepAccount=true  执行时跳过账号信息邮件；alsoDeleteIds 里的照删（用户在预览里确认过）
+  //   cursor?           分批游标：返回 hasMore 时带上返回的 cursor 再调一次
+  // }
+  if ((path === '/api/emails/cleanup' || path === '/api/emails/cleanup-codes') && request.method === 'POST') {
     if (isMock) return errorResponse('演示模式不可操作', 403);
     try {
       let body = {};
       try { body = await request.json(); } catch (_) { body = {}; }
       const days = Math.floor(Number(body?.days ?? 7));
       if (!Number.isFinite(days) || days < 0 || days > 3650) return errorResponse('days 无效（0 ~ 3650）', 400);
-      const mode = body?.mode === 'clear' ? 'clear' : 'delete';
-      const onlyCodes = body?.all !== true;
-      const threshold = toSqlTime(Date.now() - days * 24 * 3600 * 1000);
+      // 兼容旧参数 all: true
+      const target = body?.target === 'all' || body?.all === true ? 'all' : 'codes';
+      const mode = body?.mode === 'clear' && target === 'codes' ? 'clear' : 'delete';
       let filter;
       const address = String(body?.mailbox || '').trim().toLowerCase();
       if (address) {
         const access = await getMailboxAccess(db, request, options, { address });
-        if (!access.exists) return Response.json({ success: true, deleted: 0, cleared: 0, hasMore: false });
+        if (!access.exists) return Response.json({ success: true, total: 0, deleted: 0, cleared: 0, kept: 0, hasMore: false, accountMails: [], accountCount: 0 });
         if (!access.allowed) return errorResponse('无权访问此邮箱', 403);
         filter = { sql: 'm.mailbox_id = ?', binds: [access.mailbox.id] };
       } else {
         filter = scopeFilter(await resolveScope(db, request, options, url), 'm.mailbox_id');
       }
-      const codeCond = onlyCodes ? " AND m.verification_code IS NOT NULL AND m.verification_code <> ''" : '';
-      const where = `${filter.sql} AND m.received_at < ?${codeCond}`;
-      const binds = [...filter.binds, threshold];
-      if (mode === 'clear') {
-        const r = await db.prepare(`UPDATE messages SET verification_code = NULL WHERE id IN (SELECT m.id FROM messages m WHERE ${where})`).bind(...binds).run();
-        return Response.json({ success: true, deleted: 0, cleared: r?.meta?.changes || 0, hasMore: false });
+      let where = filter.sql;
+      const binds = [...filter.binds];
+      if (days > 0) {
+        where += ' AND m.received_at < ?';
+        binds.push(toSqlTime(Date.now() - days * 24 * 3600 * 1000));
       }
-      const result = await deleteMessagesInBatches(db, options.r2, where, binds);
-      return Response.json({ success: true, deleted: result.deleted, cleared: 0, hasMore: result.hasMore });
+      if (target === 'codes') where += " AND m.verification_code IS NOT NULL AND m.verification_code <> ''";
+
+      if (mode === 'clear') {
+        // 只清验证码标记不删邮件，不涉及账号信息
+        if (body?.preview) {
+          const row = await db.prepare(`SELECT COUNT(*) AS c FROM messages m WHERE ${where}`).bind(...binds).first();
+          return Response.json({ success: true, total: Number(row?.c || 0), accountCount: 0, accountMails: [], truncated: false });
+        }
+        const r = await db.prepare(`UPDATE messages SET verification_code = NULL WHERE id IN (SELECT m.id FROM messages m WHERE ${where})`).bind(...binds).run();
+        return Response.json({ success: true, deleted: 0, cleared: r?.meta?.changes || 0, kept: 0, hasMore: false });
+      }
+      const result = await cleanupMessages(db, options.r2, where, binds, {
+        preview: !!body?.preview,
+        keepAccount: body?.keepAccount !== false,
+        alsoDeleteIds: Array.isArray(body?.alsoDeleteIds) ? body.alsoDeleteIds.slice(0, 1000) : [],
+        cursor: body?.cursor,
+      });
+      return Response.json({ success: true, cleared: 0, ...result });
     } catch (e) {
-      console.error('清理验证码邮件失败:', e);
+      console.error('批量清理邮件失败:', e);
       return errorResponse('清理失败', 500);
     }
   }

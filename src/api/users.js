@@ -4,7 +4,7 @@
  */
 
 import { hashPassword } from '../utils/common.js';
-import { getJwtPayload, isStrictAdmin, sha256Hex, jsonResponse, errorResponse, deleteMessagesInBatches } from './helpers.js';
+import { getJwtPayload, isStrictAdmin, sha256Hex, jsonResponse, errorResponse, cleanupMessages } from './helpers.js';
 import { getUserDomains } from '../db/domains.js';
 import { initMockUsers, buildMockMailboxes, MOCK_DOMAINS } from './mock.js';
 import {
@@ -138,7 +138,8 @@ export async function handleUsersApi(request, db, url, path, options) {
   // ================= 用户管理接口（仅非演示模式） =================
   // 批量清空用户邮箱里的邮件（仅严格管理员）
   // body: { userIds: [1,2], days = 0（只删 N 天前的，0 = 全部）, onlyCodes = false（只删验证码邮件）,
-  //         includeDomains = false（连同授权给他们的整个域名下的邮件一起清） }
+  //         includeDomains = false（连同授权给他们的整个域名下的邮件一起清）,
+  //         preview / keepAccount / alsoDeleteIds / cursor 同 /api/emails/cleanup（账号信息邮件默认保留） }
   // 只删邮件和 R2 文件，邮箱本身保留。每次最多约 3000 封，返回 hasMore 时前端继续调用
   if (!isMock && path === '/api/users/clear-emails' && request.method === 'POST') {
     if (!isStrictAdmin(request, options)) return errorResponse('Forbidden', 403);
@@ -162,8 +163,14 @@ export async function handleUsersApi(request, db, url, path, options) {
         binds.push(new Date(Date.now() - days * 86400000).toISOString().replace('T', ' ').slice(0, 19));
       }
       if (body?.onlyCodes) where += " AND m.verification_code IS NOT NULL AND m.verification_code <> ''";
-      const result = await deleteMessagesInBatches(db, options.r2, where, binds);
-      return Response.json({ success: true, deleted: result.deleted, hasMore: result.hasMore });
+      // 先 preview 列出包含账号信息的邮件；执行时默认跳过它们（keepAccount），alsoDeleteIds 里的照删
+      const result = await cleanupMessages(db, options.r2, where, binds, {
+        preview: !!body?.preview,
+        keepAccount: body?.keepAccount !== false,
+        alsoDeleteIds: Array.isArray(body?.alsoDeleteIds) ? body.alsoDeleteIds.slice(0, 1000) : [],
+        cursor: body?.cursor,
+      });
+      return Response.json({ success: true, ...result });
     } catch (e) {
       console.error('批量清空用户邮件失败:', e);
       return errorResponse('清空失败: ' + (e?.message || e), 500);
