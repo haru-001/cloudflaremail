@@ -353,3 +353,25 @@ export async function cleanupMessages(db, r2, where, binds = [], {
   }
   return { deleted, kept, cursor: last, hasMore: true };
 }
+
+/**
+ * 邮件关键字搜索条件（作用在 messages 表的别名 alias 上），参数全部是同一个 LIKE 模式
+ * field: all = 主题 + 发件人 + 摘要 + 正文 + 验证码；subject / sender / content（摘要 + 正文）/ code
+ * @returns {{sql:string, count:number}} count = 需要绑定几次 LIKE 模式
+ */
+export function mailSearchCondition(alias = 'm', field = 'all') {
+  const col = (name) => `${alias}.${name} LIKE ? ESCAPE '\\'`;
+  const map = {
+    subject: [col('subject')],
+    sender: [col('sender')],
+    content: [col('preview'), col('content')],
+    code: [col('verification_code')],
+  };
+  const parts = map[field] || [col('subject'), col('sender'), col('preview'), col('content'), col('verification_code')];
+  return { sql: `(${parts.join(' OR ')})`, count: parts.length };
+}
+
+/** 把关键字转成 LIKE 模式（转义 % _ \\） */
+export function toLikePattern(q) {
+  return `%${String(q || '').replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+}

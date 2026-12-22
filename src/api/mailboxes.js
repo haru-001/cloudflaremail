@@ -3,7 +3,7 @@
  * @module api/mailboxes
  */
 
-import { getJwtPayload, isStrictAdmin, errorResponse, resolveAdminUserId, getAuthContext, resolveScope } from './helpers.js';
+import { getJwtPayload, isStrictAdmin, errorResponse, resolveAdminUserId, getAuthContext, resolveScope, mailSearchCondition, toLikePattern } from './helpers.js';
 import { getAvailableDomains, getUserDomains, listDomainOverview, setDomainPrivate, grantDomainToUser, revokeDomainFromUser, normalizeDomain } from '../db/domains.js';
 import { buildMockMailboxes, MOCK_DOMAINS } from './mock.js';
 import { extractEmail, generateRandomId } from '../utils/common.js';
@@ -305,7 +305,7 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
           SELECT id, address, created_at, 0 AS is_pinned,
                  CASE WHEN (password_hash IS NULL OR password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
                  COALESCE(can_login, 0) AS can_login,
-                 forward_to, COALESCE(is_favorite, 0) AS is_favorite
+                 forward_to, COALESCE(is_favorite, 0) AS is_favorite, tags, note
           FROM mailboxes
           WHERE address = ?
           LIMIT 1
@@ -372,8 +372,39 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
         whereConditions.push("(m.expires_at IS NULL OR m.expires_at = '')");
       }
       if (searchParam && searchParam.trim()) {
-        whereConditions.push('m.address LIKE ?');
-        bindParams.push(`%${searchParam.trim().toLowerCase()}%`);
+        // 搜索同时匹配地址、备注和标签
+        const q = searchParam.trim();
+        whereConditions.push('(m.address LIKE ? OR m.note LIKE ? OR m.tags LIKE ?)');
+        bindParams.push(`%${q.toLowerCase()}%`, `%${q}%`, `%${q.toUpperCase()}%`);
+      }
+      // 按邮件内容找邮箱：mail_q=关键字（mail_field = all / subject / sender / content / code）
+      // 只返回有邮件命中的邮箱，并带上命中数 hit_count 和最近一封命中邮件
+      const mailQ = String(url.searchParams.get('mail_q') || '').trim().slice(0, 100);
+      const mailField = String(url.searchParams.get('mail_field') || 'all');
+      let hitSelect = '';
+      const hitBinds = [];
+      let orderSql = 'COALESCE(um.is_pinned, 0) DESC, COALESCE(um.created_at, m.created_at) DESC, m.id DESC';
+      if (mailQ) {
+        const cond = mailSearchCondition('x', mailField);
+        const like = toLikePattern(mailQ);
+        const likes = Array(cond.count).fill(like);
+        whereConditions.push(`m.id IN (SELECT x.mailbox_id FROM messages x WHERE ${cond.sql})`);
+        bindParams.push(...likes);
+        hitSelect = `,
+               (SELECT COUNT(*) FROM messages x WHERE x.mailbox_id = m.id AND ${cond.sql}) AS hit_count,
+               (SELECT x.subject FROM messages x WHERE x.mailbox_id = m.id AND ${cond.sql} ORDER BY x.received_at DESC LIMIT 1) AS hit_subject,
+               (SELECT MAX(x.received_at) FROM messages x WHERE x.mailbox_id = m.id AND ${cond.sql}) AS hit_latest`;
+        hitBinds.push(...likes, ...likes, ...likes);
+        orderSql = 'hit_latest DESC, m.id DESC';
+      }
+
+      // 按标签筛选：tag=GPT；tag=__none__ 为没有标签的邮箱
+      const tagParam = String(url.searchParams.get('tag') || '').trim();
+      if (tagParam === '__none__') {
+        whereConditions.push("(m.tags IS NULL OR m.tags = '')");
+      } else if (tagParam) {
+        whereConditions.push('m.tags LIKE ?');
+        bindParams.push(`%,${tagParam.toUpperCase()},%`);
       }
       if (domainParam) {
         whereConditions.push('m.domain = ?');
@@ -419,14 +450,23 @@ export async function handleMailboxesApi(request, db, mailDomains, url, path, op
         SELECT m.id, m.address, m.domain, m.created_at, COALESCE(um.is_pinned, 0) AS is_pinned,
                CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
                COALESCE(m.can_login, 0) AS can_login,
-               m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite, m.expires_at,
-               CASE WHEN um.user_id IS NULL THEN 0 ELSE 1 END AS is_owned
+               m.forward_to, COALESCE(m.is_favorite, 0) AS is_favorite, m.expires_at, m.tags, m.note,
+               CASE WHEN um.user_id IS NULL THEN 0 ELSE 1 END AS is_owned${hitSelect}
         FROM mailboxes m ${joinSql}
         ${whereClause}
-        ORDER BY COALESCE(um.is_pinned, 0) DESC, COALESCE(um.created_at, m.created_at) DESC, m.id DESC
+        ORDER BY ${orderSql}
         LIMIT ? OFFSET ?
-      `).bind(...joinBind, ...bindParams, limit, offset).all();
-      return Response.json({ list: results || [], total, scope: scope.type === 'all' ? 'all' : 'mine' });
+      `).bind(...hitBinds, ...joinBind, ...bindParams, limit, offset).all();
+      let hitTotal;
+      if (mailQ) {
+        const cond = mailSearchCondition('x', mailField);
+        const row = await db.prepare(`
+          SELECT COUNT(*) AS c FROM messages x
+          WHERE ${cond.sql} AND x.mailbox_id IN (SELECT m.id FROM mailboxes m ${joinSql} ${whereClause})
+        `).bind(...Array(cond.count).fill(toLikePattern(mailQ)), ...joinBind, ...bindParams).first();
+        hitTotal = Number(row?.c || 0);
+      }
+      return Response.json({ list: results || [], total, scope: scope.type === 'all' ? 'all' : 'mine', ...(mailQ ? { hit_total: hitTotal } : {}) });
     } catch (e) {
       console.error('查询邮箱列表失败:', e);
       return Response.json({ list: [], total: 0 });

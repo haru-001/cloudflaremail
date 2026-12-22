@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AtSign,
   Check,
@@ -10,11 +10,15 @@ import {
   RotateCcw,
   Sparkles,
   Star,
+  StickyNote,
+  Tag,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { AppShell } from "@/components/app-shell"
+import { TagChip } from "@/components/tag-chip"
+import { TagInput } from "@/components/tag-input"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -28,6 +32,8 @@ import { Slider } from "@/components/ui/slider"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   createMailbox as createMailboxRequest,
+  fetchMailboxTags,
+  updateMailboxLabels,
   generateMailbox as generateMailboxRequest,
   getErrorMessage,
 } from "@/lib/api"
@@ -61,6 +67,7 @@ type CreatedItem = {
   createdAt: number
   mode: "random" | "custom"
   expiresAt?: string | null
+  tags?: string[]
 }
 
 function panelClassName() {
@@ -96,7 +103,9 @@ function AddressDot({ address }: { address: string }) {
   return (
     <span
       className="size-2 shrink-0 rounded-full"
-      style={{ backgroundColor: `oklch(0.68 0.14 ${identityHue(address || "-")})` }}
+      style={{
+        backgroundColor: `oklch(0.68 0.14 ${identityHue(address || "-")})`,
+      }}
     />
   )
 }
@@ -126,22 +135,39 @@ export function CreatePage() {
   const [copied, setCopied] = useState<string | null>(null)
   const [sampleSeed, setSampleSeed] = useState(0)
   const [ttl, setTtl] = useState(0)
+  // 创建时直接打上的标签和备注（可选）
+  const [newTags, setNewTags] = useState<string[]>([])
+  const [newNote, setNewNote] = useState("")
+  const tagsQuery = useQuery({
+    queryKey: ["mailbox-tags"],
+    queryFn: fetchMailboxTags,
+    staleTime: 60_000,
+  })
 
   const domainIndex = Math.max(0, domains.indexOf(selectedDomain))
-  const [minLength, maxLength] = [lengthRange[0], lengthRange[1] ?? lengthRange[0]]
+  const [minLength, maxLength] = [
+    lengthRange[0],
+    lengthRange[1] ?? lengthRange[0],
+  ]
   const normalizedLocal = localPart.trim().toLowerCase()
   const localValid = LOCAL_PART_PATTERN.test(normalizedLocal)
   const unlimited = !quota || quota.limit < 0
   const remaining = unlimited ? Infinity : Math.max(0, quota.limit - quota.used)
-  const quotaPercent = unlimited || !quota?.limit ? 0 : Math.min(100, (quota.used / quota.limit) * 100)
-  const effectiveCount = Math.min(count, remaining === Infinity ? count : remaining)
+  const quotaPercent =
+    unlimited || !quota?.limit
+      ? 0
+      : Math.min(100, (quota.used / quota.limit) * 100)
+  const effectiveCount = Math.min(
+    count,
+    remaining === Infinity ? count : remaining
+  )
   const readOnly = session?.role === "guest"
 
   // 仅用于展示长度效果的示例，真正的随机名由后端生成
   const sample = useMemo(
     () => sampleLocal(randomBetween(minLength, maxLength)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [minLength, maxLength, sampleSeed],
+    [minLength, maxLength, sampleSeed]
   )
 
   const refreshLists = () =>
@@ -152,10 +178,32 @@ export function CreatePage() {
       queryClient.invalidateQueries({ queryKey: ["recent-inbox"] }),
     ])
 
+  /** 新建完成后统一打标签 / 写备注；失败不影响创建结果 */
+  const applyLabels = async (addresses: string[]) => {
+    const note = newNote.trim()
+    if (!addresses.length || (!newTags.length && !note)) return []
+    try {
+      await updateMailboxLabels({
+        addresses,
+        addTags: newTags,
+        note,
+        noteMode: note ? "set" : "keep",
+      })
+      void queryClient.invalidateQueries({ queryKey: ["mailbox-tags"] })
+      return newTags
+    } catch (error) {
+      toast.error(getErrorMessage(error, "邮箱已创建，但标签 / 备注保存失败"))
+      return []
+    }
+  }
+
   const pushCreated = (items: CreatedItem[]) => {
     setCreated((current) => {
       const seen = new Set(items.map((item) => item.address))
-      return [...items, ...current.filter((item) => !seen.has(item.address))].slice(0, 50)
+      return [
+        ...items,
+        ...current.filter((item) => !seen.has(item.address)),
+      ].slice(0, 50)
     })
   }
 
@@ -180,10 +228,21 @@ export function CreatePage() {
         for (let attempt = 0; attempt < 3 && !done; attempt += 1) {
           try {
             const length = randomBetween(minLength, maxLength)
-            const response = await generateMailboxRequest(length, domainIndex, ttl)
-            results.push({ address: response.email, createdAt: Date.now(), mode: "random", expiresAt: response.expires_at })
+            const response = await generateMailboxRequest(
+              length,
+              domainIndex,
+              ttl
+            )
+            results.push({
+              address: response.email,
+              createdAt: Date.now(),
+              mode: "random",
+              expiresAt: response.expires_at,
+            })
             // 建一个就放进本地列表一个：控制台的邮箱选择器和「全部」视图立刻能看到，不用等整批建完再重新拉取
-            addLocalMailboxes([{ address: response.email, expiresAt: response.expires_at }])
+            addLocalMailboxes([
+              { address: response.email, expiresAt: response.expires_at },
+            ])
             done = true
           } catch (error) {
             lastError = getErrorMessage(error, "生成失败")
@@ -198,13 +257,20 @@ export function CreatePage() {
     }
 
     if (results.length) {
-      pushCreated(results)
+      const tags = await applyLabels(results.map((item) => item.address))
+      pushCreated(results.map((item) => ({ ...item, tags })))
       selectMailbox(results[0].address)
       await refreshLists()
-      toast.success(results.length > 1 ? `已生成 ${results.length} 个邮箱` : `已生成 ${results[0].address}`)
+      toast.success(
+        results.length > 1
+          ? `已生成 ${results.length} 个邮箱`
+          : `已生成 ${results[0].address}`
+      )
     }
     if (results.length < effectiveCount) {
-      toast.error(`${effectiveCount - results.length} 个生成失败：${lastError || "请稍后重试"}`)
+      toast.error(
+        `${effectiveCount - results.length} 个生成失败：${lastError || "请稍后重试"}`
+      )
     }
   }
 
@@ -215,9 +281,24 @@ export function CreatePage() {
     }
     try {
       setBusy(true)
-      const response = await createMailboxRequest(normalizedLocal, domainIndex, ttl)
-      pushCreated([{ address: response.email, createdAt: Date.now(), mode: "custom", expiresAt: response.expires_at }])
-      addLocalMailboxes([{ address: response.email, expiresAt: response.expires_at }])
+      const response = await createMailboxRequest(
+        normalizedLocal,
+        domainIndex,
+        ttl
+      )
+      const tags = await applyLabels([response.email])
+      pushCreated([
+        {
+          address: response.email,
+          createdAt: Date.now(),
+          mode: "custom",
+          expiresAt: response.expires_at,
+          tags,
+        },
+      ])
+      addLocalMailboxes([
+        { address: response.email, expiresAt: response.expires_at },
+      ])
       selectMailbox(response.email)
       setLocalPart("")
       await refreshLists()
@@ -233,7 +314,10 @@ export function CreatePage() {
     try {
       await copyText(text)
       setCopied(text)
-      window.setTimeout(() => setCopied((current) => (current === text ? null : current)), 1500)
+      window.setTimeout(
+        () => setCopied((current) => (current === text ? null : current)),
+        1500
+      )
       toast.success(label)
     } catch {
       toast.error("复制失败，请重试")
@@ -250,7 +334,7 @@ export function CreatePage() {
       [...mailboxes]
         .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
         .slice(0, 8),
-    [mailboxes],
+    [mailboxes]
   )
 
   return (
@@ -270,16 +354,29 @@ export function CreatePage() {
           <section className={`${panelClassName()} flex flex-col`}>
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
               <div>
-                <h1 className="text-lg font-semibold tracking-tight text-foreground">新建邮箱地址</h1>
-                <p className="mt-0.5 text-xs text-muted-foreground">创建后立即可以收信，新邮件会出现在控制台的「全部」里。</p>
+                <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                  新建邮箱地址
+                </h1>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  创建后立即可以收信，新邮件会出现在控制台的「全部」里。
+                </p>
               </div>
-              <Tabs value={mode} onValueChange={(value) => setMode(value as "random" | "custom")}>
+              <Tabs
+                value={mode}
+                onValueChange={(value) => setMode(value as "random" | "custom")}
+              >
                 <TabsList className="h-9 rounded-xl bg-secondary">
-                  <TabsTrigger value="random" className="gap-1.5 rounded-lg px-3">
+                  <TabsTrigger
+                    value="random"
+                    className="gap-1.5 rounded-lg px-3"
+                  >
                     <Dices className="h-3.5 w-3.5" />
                     随机
                   </TabsTrigger>
-                  <TabsTrigger value="custom" className="gap-1.5 rounded-lg px-3">
+                  <TabsTrigger
+                    value="custom"
+                    className="gap-1.5 rounded-lg px-3"
+                  >
                     <PenLine className="h-3.5 w-3.5" />
                     自定义
                   </TabsTrigger>
@@ -290,7 +387,9 @@ export function CreatePage() {
             <div className="grid gap-5 px-5 py-5">
               {/* 域名 */}
               <div className="grid gap-2">
-                <div className="text-xs font-medium text-muted-foreground">域名</div>
+                <div className="text-xs font-medium text-muted-foreground">
+                  域名
+                </div>
                 {domains.length > 1 ? (
                   <div className="flex flex-wrap gap-2">
                     {domains.map((domain) => (
@@ -310,9 +409,16 @@ export function CreatePage() {
                     ))}
                   </div>
                 ) : (
-                  <Select value={selectedDomain || undefined} onValueChange={setSelectedDomain}>
+                  <Select
+                    value={selectedDomain || undefined}
+                    onValueChange={setSelectedDomain}
+                  >
                     <SelectTrigger className="h-10 w-full rounded-xl">
-                      <SelectValue placeholder={domainsLoading ? "域名加载中..." : "暂无可用域名"} />
+                      <SelectValue
+                        placeholder={
+                          domainsLoading ? "域名加载中..." : "暂无可用域名"
+                        }
+                      />
                     </SelectTrigger>
                     <SelectContent>
                       {domains.map((domain) => (
@@ -328,9 +434,13 @@ export function CreatePage() {
               {/* 有效期（随机和自定义共用） */}
               <div className="grid gap-2">
                 <div className="flex items-center justify-between">
-                  <div className="text-xs font-medium text-muted-foreground">有效期</div>
+                  <div className="text-xs font-medium text-muted-foreground">
+                    有效期
+                  </div>
                   {ttl > 0 ? (
-                    <div className="text-[11px] text-muted-foreground">到期后邮箱和邮件会在当天的清理任务中删除</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      到期后邮箱和邮件会在当天的清理任务中删除
+                    </div>
                   ) : null}
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -351,19 +461,64 @@ export function CreatePage() {
                 </div>
               </div>
 
+              {/* 标签和备注（可选）：建好后自动打上，批量注册时方便区分用途 */}
+              <div className="grid gap-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <Tag className="h-3.5 w-3.5" />
+                    标签和备注
+                    <span className="font-normal">（可选）</span>
+                  </div>
+                  {newTags.length || newNote.trim() ? (
+                    <button
+                      type="button"
+                      className="text-[11px] text-muted-foreground hover:text-foreground"
+                      onClick={() => {
+                        setNewTags([])
+                        setNewNote("")
+                      }}
+                    >
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+                <TagInput
+                  value={newTags}
+                  onChange={setNewTags}
+                  suggestions={(tagsQuery.data ?? []).map((item) => item.tag)}
+                />
+                <div className="relative">
+                  <StickyNote className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={newNote}
+                    onChange={(event) =>
+                      setNewNote(event.target.value.slice(0, 200))
+                    }
+                    placeholder="备注，例如：ChatGPT 批量注册 12/22"
+                    className="h-10 rounded-xl pl-8 text-sm"
+                  />
+                </div>
+              </div>
+
               {mode === "random" ? (
                 <>
                   {/* 长度区间 */}
                   <div className="grid gap-3">
                     <div className="flex items-center justify-between">
-                      <div className="text-xs font-medium text-muted-foreground">随机名称长度</div>
+                      <div className="text-xs font-medium text-muted-foreground">
+                        随机名称长度
+                      </div>
                       <div className="font-mono text-sm font-semibold text-foreground">
-                        {minLength === maxLength ? `${minLength} 位` : `${minLength} – ${maxLength} 位`}
+                        {minLength === maxLength
+                          ? `${minLength} 位`
+                          : `${minLength} – ${maxLength} 位`}
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {LENGTH_PRESETS.map((preset) => {
-                        const active = preset.value[0] === minLength && preset.value[1] === maxLength
+                        const active =
+                          preset.value[0] === minLength &&
+                          preset.value[1] === maxLength
                         return (
                           <button
                             key={preset.label}
@@ -380,7 +535,7 @@ export function CreatePage() {
                         )
                       })}
                     </div>
-                    <div className="rounded-xl bg-secondary/60 px-4 pb-3 pt-4">
+                    <div className="rounded-xl bg-secondary/60 px-4 pt-4 pb-3">
                       <Slider
                         value={lengthRange}
                         min={LENGTH_MIN}
@@ -389,21 +544,24 @@ export function CreatePage() {
                         minStepsBetweenThumbs={0}
                         onValueChange={setLengthRange}
                       />
-                      <div className="mt-2 flex justify-between text-[10px] tabular-nums text-muted-foreground">
+                      <div className="mt-2 flex justify-between text-[10px] text-muted-foreground tabular-nums">
                         <span>{LENGTH_MIN}</span>
                         <span>{LENGTH_MAX}</span>
                       </div>
                     </div>
                     {minLength <= 4 ? (
                       <p className="text-[11px] leading-5 text-muted-foreground">
-                        3–4 位地址组合较少，可能撞上已被占用的地址，会自动重试换一个。
+                        3–4
+                        位地址组合较少，可能撞上已被占用的地址，会自动重试换一个。
                       </p>
                     ) : null}
                   </div>
 
                   {/* 数量 */}
                   <div className="grid gap-2">
-                    <div className="text-xs font-medium text-muted-foreground">一次生成</div>
+                    <div className="text-xs font-medium text-muted-foreground">
+                      一次生成
+                    </div>
                     <div className="grid grid-cols-4 gap-2">
                       {COUNT_OPTIONS.map((option) => (
                         <button
@@ -425,10 +583,14 @@ export function CreatePage() {
                   {/* 预览 + 按钮 */}
                   <div className="flex items-center gap-3 rounded-2xl border border-dashed border-border px-4 py-3">
                     <div className="min-w-0 flex-1">
-                      <div className="text-[11px] text-muted-foreground">示例效果</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        示例效果
+                      </div>
                       <div className="truncate font-mono text-base text-foreground">
                         <span className="font-semibold">{sample}</span>
-                        <span className="text-muted-foreground">@{selectedDomain || "domain"}</span>
+                        <span className="text-muted-foreground">
+                          @{selectedDomain || "domain"}
+                        </span>
                       </div>
                     </div>
                     <Button
@@ -444,10 +606,20 @@ export function CreatePage() {
                   <Button
                     size="lg"
                     className="h-11 rounded-xl text-[15px]"
-                    disabled={busy || readOnly || domainsLoading || !domains.length || effectiveCount <= 0}
+                    disabled={
+                      busy ||
+                      readOnly ||
+                      domainsLoading ||
+                      !domains.length ||
+                      effectiveCount <= 0
+                    }
                     onClick={() => void handleGenerate()}
                   >
-                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                    {busy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-4 w-4" />
+                    )}
                     {busy
                       ? `生成中 ${progress}/${effectiveCount}`
                       : effectiveCount <= 0
@@ -463,13 +635,16 @@ export function CreatePage() {
               ) : (
                 <>
                   <div className="grid gap-2">
-                    <div className="text-xs font-medium text-muted-foreground">邮箱前缀</div>
+                    <div className="text-xs font-medium text-muted-foreground">
+                      邮箱前缀
+                    </div>
                     <div className="flex items-stretch overflow-hidden rounded-xl border border-input bg-background focus-within:ring-2 focus-within:ring-ring/40">
                       <Input
                         value={localPart}
                         onChange={(event) => setLocalPart(event.target.value)}
                         onKeyDown={(event) => {
-                          if (event.key === "Enter" && localValid && !busy) void handleCreateCustom()
+                          if (event.key === "Enter" && localValid && !busy)
+                            void handleCreateCustom()
                         }}
                         placeholder="例如 hello"
                         autoFocus
@@ -482,7 +657,9 @@ export function CreatePage() {
                     </div>
                     <p
                       className={`text-[11px] leading-5 ${
-                        localPart.length > 0 && !localValid ? "text-destructive" : "text-muted-foreground"
+                        localPart.length > 0 && !localValid
+                          ? "text-destructive"
+                          : "text-muted-foreground"
                       }`}
                     >
                       小写字母、数字、点 . 下划线 _ 短横线 -，最长 64 位。
@@ -491,11 +668,25 @@ export function CreatePage() {
                   <Button
                     size="lg"
                     className="h-11 rounded-xl text-[15px]"
-                    disabled={busy || readOnly || !localValid || domainsLoading || remaining <= 0}
+                    disabled={
+                      busy ||
+                      readOnly ||
+                      !localValid ||
+                      domainsLoading ||
+                      remaining <= 0
+                    }
                     onClick={() => void handleCreateCustom()}
                   >
-                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PenLine className="h-4 w-4" />}
-                    {busy ? "创建中..." : normalizedLocal ? `创建 ${normalizedLocal}@${selectedDomain}` : "创建邮箱"}
+                    {busy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <PenLine className="h-4 w-4" />
+                    )}
+                    {busy
+                      ? "创建中..."
+                      : normalizedLocal
+                        ? `创建 ${normalizedLocal}@${selectedDomain}`
+                        : "创建邮箱"}
                   </Button>
                 </>
               )}
@@ -505,7 +696,11 @@ export function CreatePage() {
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>邮箱配额</span>
                   <span className="tabular-nums">
-                    {quota ? (unlimited ? `已用 ${quota.used} · 不限量` : `${quota.used} / ${quota.limit}`) : "--"}
+                    {quota
+                      ? unlimited
+                        ? `已用 ${quota.used} · 不限量`
+                        : `${quota.used} / ${quota.limit}`
+                      : "--"}
                   </span>
                 </div>
                 {!unlimited ? (
@@ -526,14 +721,23 @@ export function CreatePage() {
               <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
                 <div className="text-sm font-semibold text-foreground">
                   本次创建
-                  {created.length ? <span className="ml-1.5 text-xs font-normal text-muted-foreground">{created.length} 个</span> : null}
+                  {created.length ? (
+                    <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                      {created.length} 个
+                    </span>
+                  ) : null}
                 </div>
                 {created.length > 1 ? (
                   <Button
                     variant="ghost"
                     size="sm"
                     className="h-7 rounded-lg px-2 text-xs"
-                    onClick={() => void copyWithToast(created.map((item) => item.address).join("\n"), `已复制 ${created.length} 个地址`)}
+                    onClick={() =>
+                      void copyWithToast(
+                        created.map((item) => item.address).join("\n"),
+                        `已复制 ${created.length} 个地址`
+                      )
+                    }
                   >
                     <Copy className="h-3.5 w-3.5" />
                     全部复制
@@ -545,16 +749,27 @@ export function CreatePage() {
                   <div className="flex size-11 items-center justify-center rounded-2xl bg-secondary text-muted-foreground">
                     <Sparkles className="h-5 w-5" />
                   </div>
-                  <div className="text-sm text-muted-foreground">新建的地址会出现在这里，一键复制或查看收件</div>
+                  <div className="text-sm text-muted-foreground">
+                    新建的地址会出现在这里，一键复制或查看收件
+                  </div>
                 </div>
               ) : (
                 <ul className="max-h-[360px] divide-y divide-border overflow-y-auto">
                   {created.map((item) => (
-                    <li key={item.address} className="flex items-center gap-2 px-4 py-2.5 animate-in fade-in-0 slide-in-from-top-1 duration-300">
+                    <li
+                      key={item.address}
+                      className="flex animate-in items-center gap-2 px-4 py-2.5 duration-300 fade-in-0 slide-in-from-top-1"
+                    >
                       <AddressDot address={item.address} />
-                      <span className="min-w-0 flex-1 truncate font-mono text-sm text-foreground" title={item.address}>
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-sm text-foreground"
+                        title={item.address}
+                      >
                         {item.address}
                       </span>
+                      {item.tags?.slice(0, 2).map((tag) => (
+                        <TagChip key={tag} tag={tag} />
+                      ))}
                       {item.expiresAt ? (
                         <span className="shrink-0 rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
                           {formatExpiry(item.expiresAt)}
@@ -564,10 +779,16 @@ export function CreatePage() {
                         variant="ghost"
                         size="icon"
                         className="size-8 rounded-lg"
-                        onClick={() => void copyWithToast(item.address, "邮箱地址已复制")}
+                        onClick={() =>
+                          void copyWithToast(item.address, "邮箱地址已复制")
+                        }
                         aria-label="复制地址"
                       >
-                        {copied === item.address ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
+                        {copied === item.address ? (
+                          <Check className="h-4 w-4 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-4 w-4" />
+                        )}
                       </Button>
                       <Button
                         variant="outline"
@@ -586,21 +807,33 @@ export function CreatePage() {
 
             <section className={panelClassName()}>
               <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
-                <div className="text-sm font-semibold text-foreground">我的邮箱</div>
-                <span className="text-xs text-muted-foreground">{mailboxes.length} 个</span>
+                <div className="text-sm font-semibold text-foreground">
+                  我的邮箱
+                </div>
+                <span className="text-xs text-muted-foreground">
+                  {mailboxes.length} 个
+                </span>
               </div>
               {mailboxesLoading ? (
                 <div className="grid gap-2 p-4">
                   {Array.from({ length: 4 }, (_, index) => (
-                    <div key={index} className="h-5 animate-pulse rounded bg-secondary" />
+                    <div
+                      key={index}
+                      className="h-5 animate-pulse rounded bg-secondary"
+                    />
                   ))}
                 </div>
               ) : recentMailboxes.length === 0 ? (
-                <div className="px-4 py-8 text-center text-sm text-muted-foreground">还没有邮箱</div>
+                <div className="px-4 py-8 text-center text-sm text-muted-foreground">
+                  还没有邮箱
+                </div>
               ) : (
                 <ul className="divide-y divide-border">
                   {recentMailboxes.map((mailbox) => (
-                    <li key={mailbox.id} className="group flex items-center gap-2 px-4 py-2">
+                    <li
+                      key={mailbox.id}
+                      className="group flex items-center gap-2 px-4 py-2"
+                    >
                       <AddressDot address={mailbox.address} />
                       <button
                         type="button"
@@ -610,10 +843,14 @@ export function CreatePage() {
                       >
                         {mailbox.address}
                       </button>
-                      {mailbox.isFavorite ? <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-500" /> : null}
+                      {mailbox.isFavorite ? (
+                        <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-500" />
+                      ) : null}
                       <span
                         className={`shrink-0 text-[11px] tabular-nums ${
-                          mailbox.expiresAt ? "text-amber-600 dark:text-amber-300" : "text-muted-foreground"
+                          mailbox.expiresAt
+                            ? "text-amber-600 dark:text-amber-300"
+                            : "text-muted-foreground"
                         }`}
                       >
                         {mailbox.expiresAt
@@ -626,10 +863,16 @@ export function CreatePage() {
                         variant="ghost"
                         size="icon"
                         className="size-7 rounded-lg opacity-60 group-hover:opacity-100"
-                        onClick={() => void copyWithToast(mailbox.address, "邮箱地址已复制")}
+                        onClick={() =>
+                          void copyWithToast(mailbox.address, "邮箱地址已复制")
+                        }
                         aria-label="复制地址"
                       >
-                        {copied === mailbox.address ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copied === mailbox.address ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
                       </Button>
                     </li>
                   ))}

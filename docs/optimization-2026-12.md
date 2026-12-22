@@ -72,3 +72,23 @@ npx wrangler deploy
 ```
 
 不需要手动迁移数据库：新表和索引在第一次请求时自动创建。可选：在 Cloudflare 控制台加 `CODE_RETENTION_DAYS=7`。
+
+## 7. 邮箱标签和备注（2026-12-22）
+
+- 字段：`mailboxes.tags`（存成 `,GPT,TWTR,`，英文自动大写，每个最长 12 字符，每个邮箱最多 8 个）、`mailboxes.note`（最长 200 字）。
+- 「我的邮箱」页：每行显示彩色标签和备注；顶部标签栏按标签筛选（含「无标签」）；勾选后底部「标签 / 备注」批量加 / 移除标签、覆盖或追加备注；每行「标签」按钮单独编辑。普通用户也能用（名下邮箱 + 授权域名）。
+- 搜索框「地址」模式同时匹配地址、标签和备注。
+- 创建页可填标签和备注，批量创建完自动打上。
+- 接口：`POST /api/mailboxes/labels`、`GET /api/mailboxes/tags`、`GET /api/mailboxes?tag=GPT`。
+
+## 8. 新邮件小窗 + 置顶小窗
+
+- 新邮件在右下角弹出卡片：收件邮箱（含标签 / 备注）、发件人和主题、大号验证码，点击复制；验证码卡停 90 秒、普通邮件 15 秒，鼠标放上去暂停。
+- 收件页搜索框旁「置顶小窗」：Chrome / Edge 用 Document Picture-in-Picture，浮在所有窗口上面，列出最新验证码，一点就复制；其它浏览器退回普通小窗口。
+- 右上角账户菜单：新邮件小窗、自动复制验证码、提示音、系统通知开关（存在 localStorage `cfm:mail-alerts`）。
+
+## 9. 按邮件内容找邮箱
+
+- 搜索范围加上正文（`messages.content`）；收件页搜索提示「分布在 N 个邮箱」，点「按邮箱查看」跳到我的邮箱页。
+- 「我的邮箱」页搜索切到「邮件内容」：列出所有收到过包含关键字邮件的邮箱，显示命中封数和最近一封主题，可按 全部 / 主题 / 发件人 / 正文 / 验证码 限定，「全选这 N 个」后批量复制或打标签。
+- 接口：`GET /api/mailboxes?mail_q=关键字&mail_field=content`（返回 `hit_count` / `hit_subject` / `hit_total`），`GET /api/emails/search?field=`。

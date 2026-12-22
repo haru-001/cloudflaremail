@@ -46,6 +46,11 @@ type ApiMailbox = {
   forwardTo?: string | null
   category?: "personal" | "team" | "campaign"
   expires_at?: string | null
+  tags?: string | null
+  note?: string | null
+  hit_count?: number
+  hit_subject?: string | null
+  hit_latest?: string | null
 }
 
 type ApiEmailListItem = {
@@ -86,7 +91,14 @@ type MailboxesQuery = {
   forward?: boolean
   /** 有效期筛选：expired 已过期（宽限期内）· expiring 24 小时内到期 · permanent 永久 */
   expiry?: "expired" | "expiring" | "permanent"
+  /** 按标签筛选；"__none__" = 没有标签 */
+  tag?: string
+  /** 按邮件内容找邮箱：关键字 */
+  mailQ?: string
+  mailField?: MailSearchField
 }
+
+export type MailSearchField = "all" | "subject" | "sender" | "content" | "code"
 
 type UsersQuery = {
   page?: number
@@ -159,6 +171,14 @@ export function getErrorMessage(error: unknown, fallback: string) {
   return fallback
 }
 
+/** ",GPT,TWTR," → ["GPT", "TWTR"] */
+function parseTags(value?: string | null) {
+  return String(value || "")
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter(Boolean)
+}
+
 function mapMailbox(item: ApiMailbox): MailboxRecord {
   const address = item.address
   return {
@@ -170,6 +190,11 @@ function mapMailbox(item: ApiMailbox): MailboxRecord {
     canLogin: Boolean(item.can_login ?? item.canLogin),
     forwardTo: item.forward_to ?? item.forwardTo ?? null,
     expiresAt: item.expires_at ?? null,
+    tags: parseTags(item.tags),
+    note: item.note ?? null,
+    hitCount: item.hit_count,
+    hitSubject: item.hit_subject ?? null,
+    hitLatest: item.hit_latest ?? null,
     category:
       item.category ??
       (address.includes("icloud")
@@ -346,6 +371,13 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
   if (query.expiry) {
     params.set("expiry", query.expiry)
   }
+  if (query.tag) {
+    params.set("tag", query.tag)
+  }
+  if (query.mailQ) {
+    params.set("mail_q", query.mailQ)
+    if (query.mailField && query.mailField !== "all") params.set("mail_field", query.mailField)
+  }
 
   const path = `/api/mailboxes${params.size ? `?${params.toString()}` : ""}`
 
@@ -355,6 +387,7 @@ export async function fetchMailboxesPage(query: MailboxesQuery = {}) {
     const pageSize = query.size ?? (data.list.length || 1)
     return {
       list: data.list.map(mapMailbox),
+      hitTotal: (data as { hit_total?: number }).hit_total,
       total: data.total || data.list.length,
       page: currentPage,
       size: pageSize,
@@ -582,11 +615,11 @@ export async function unsubscribeEmail(id: number) {
   )
 }
 
-/** 跨邮箱搜索（主题 / 发件人 / 摘要 / 验证码 / 收件地址） */
-export async function searchInbox(q: string, limit = 60) {
-  const items = await requestJson<ApiEmailListItem[]>(
-    scoped(`/api/emails/search?${new URLSearchParams({ q, limit: String(limit) }).toString()}`),
-  )
+/** 跨邮箱搜索（主题 / 发件人 / 摘要 / 正文 / 验证码 / 收件地址） */
+export async function searchInbox(q: string, limit = 100, field: MailSearchField = "all") {
+  const params = new URLSearchParams({ q, limit: String(limit) })
+  if (field !== "all") params.set("field", field)
+  const items = await requestJson<ApiEmailListItem[]>(scoped(`/api/emails/search?${params.toString()}`))
   return (items ?? []).map((item) => mapEmail(item, item.mailbox ?? "", "inbox"))
 }
 
@@ -1058,4 +1091,30 @@ export async function searchAllMailboxes(q: string, size = 50) {
 /** 用户被授权的根域名 */
 export async function fetchUserDomains(userId: number) {
   return requestJson<string[]>(`/api/users/${userId}/domains`)
+}
+
+/** 当前范围内用到的标签和使用数 */
+export async function fetchMailboxTags() {
+  const data = await requestJson<{ tags: Array<{ tag: string; count: number }> }>(scoped("/api/mailboxes/tags"))
+  return data?.tags ?? []
+}
+
+export type LabelUpdate = {
+  addresses: string[]
+  addTags?: string[]
+  removeTags?: string[]
+  /** 直接替换成这组标签 */
+  setTags?: string[]
+  note?: string
+  /** keep 不改备注；set 覆盖；append 追加一行 */
+  noteMode?: "keep" | "set" | "append"
+}
+
+/** 批量修改邮箱标签和备注 */
+export async function updateMailboxLabels(payload: LabelUpdate) {
+  return requestJson<{ success: boolean; updated: number; skipped: string[]; truncated: number }>("/api/mailboxes/labels", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
 }

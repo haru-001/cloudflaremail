@@ -9,6 +9,14 @@ export type MailboxRecord = {
   category: "personal" | "team" | "campaign"
   /** 到期时间（ISO），null 表示永久 */
   expiresAt?: string | null
+  /** 标签，例如 ["GPT", "TWTR"] */
+  tags?: string[]
+  /** 备注 */
+  note?: string | null
+  /** 按邮件内容找邮箱时：命中的邮件数 / 最近一封命中邮件的主题和时间 */
+  hitCount?: number
+  hitSubject?: string | null
+  hitLatest?: string | null
 }
 
 export type MailMessage = {

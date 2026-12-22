@@ -8,6 +8,7 @@ import { handleMailboxesApi } from './mailboxes.js';
 import { handleEmailsApi } from './emails.js';
 import { handleSendApi } from './send.js';
 import { handleShareCreate } from './share.js';
+import { handleLabelsApi } from './labels.js';
 import {
   getJwtPayload,
   errorResponse,
@@ -176,6 +177,10 @@ export async function handleApiRequest(request, db, mailDomains, options = {
   if (path === '/api/mailboxes/share' && request.method === 'POST') {
     return handleShareCreate(request, db, options);
   }
+
+  // 邮箱标签和备注
+  response = await handleLabelsApi(request, db, url, path, options);
+  if (response) return response;
 
   // 用户管理 API
   response = await handleUsersApi(request, db, url, path, options);

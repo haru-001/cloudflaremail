@@ -296,3 +296,33 @@
     transform: translateX(300%);
   }
 }
+
+/* 新邮件小窗：底部进度条走完自动关闭，鼠标移上去暂停 */
+@keyframes cfm-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes cfm-popup-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cfm-code-flash {
+  0% {
+    background-color: color-mix(in oklab, var(--color-primary) 22%, transparent);
+  }
+  100% {
+    background-color: color-mix(in oklab, var(--color-primary) 7%, transparent);
+  }
+}

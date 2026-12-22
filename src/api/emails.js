@@ -3,7 +3,7 @@
  * @module api/emails
  */
 
-import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere, getMailboxAccess, resolveScope, scopeFilter, cleanupMessages } from './helpers.js';
+import { getJwtPayload, errorResponse, isStrictAdmin, getAuthContext, deleteMessagesWhere, getMailboxAccess, resolveScope, scopeFilter, cleanupMessages, mailSearchCondition } from './helpers.js';
 import { buildMockEmails, buildMockEmailDetail } from './mock.js';
 import { extractEmail } from '../utils/common.js';
 import { getMailboxIdByAddress, getOrCreateMailboxId, recordSentEmail } from '../db/index.js';
@@ -341,11 +341,14 @@ export async function handleEmailsApi(request, db, url, path, options) {
   // 跨邮箱搜索：在范围内按主题 / 发件人 / 摘要 / 验证码 / 收件地址搜索
   if (path === '/api/emails/search' && request.method === 'GET') {
     const q = String(url.searchParams.get('q') || '').trim().slice(0, 100);
-    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 100));
+    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 200));
     if (!q) return Response.json([]);
     if (isMock) return Response.json([]);
     const like = `%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
-    const where = `(m.subject LIKE ? ESCAPE '\\' OR m.sender LIKE ? ESCAPE '\\' OR m.preview LIKE ? ESCAPE '\\' OR m.verification_code LIKE ? ESCAPE '\\' OR mb.address LIKE ? ESCAPE '\\')`;
+    // 搜索范围包含正文（messages.content）
+    const field = String(url.searchParams.get('field') || 'all');
+    const fieldWhere = mailSearchCondition('m', field);
+    const where = field === 'all' ? `(${fieldWhere.sql} OR mb.address LIKE ? ESCAPE '\\')` : fieldWhere.sql;
     try {
       const scope = await resolveScope(db, request, options, url);
       const filter = scopeFilter(scope, 'm.mailbox_id');
@@ -356,7 +359,7 @@ export async function handleEmailsApi(request, db, url, path, options) {
         FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
         WHERE ${filter.sql} AND ${where}${timeCond}
         ORDER BY m.received_at DESC LIMIT ?
-      `).bind(...filter.binds, like, like, like, like, like, ...timeBind, limit).all();
+      `).bind(...filter.binds, ...Array(fieldWhere.count + (field === 'all' ? 1 : 0)).fill(like), ...timeBind, limit).all();
       return Response.json(results || []);
     } catch (e) {
       console.error('搜索邮件失败:', e);
