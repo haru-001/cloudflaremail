@@ -843,6 +843,9 @@ export function CreatePage() {
                       >
                         {mailbox.address}
                       </button>
+                      {mailbox.tags?.slice(0, 2).map((tag) => (
+                        <TagChip key={tag} tag={tag} />
+                      ))}
                       {mailbox.isFavorite ? (
                         <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-500" />
                       ) : null}

@@ -30,7 +30,7 @@ export function tagHue(tag: string) {
   for (let i = 0; i < tag.length; i += 1)
     hash = (hash * 31 + tag.charCodeAt(i)) >>> 0
   // 避开和「危险 / 警告」太像的红黄区间，挑 12 个间隔明显的色相
-  const hues = [200, 230, 255, 280, 305, 330, 150, 170, 185, 120, 25, 50]
+  const hues = [200, 230, 255, 280, 305, 330, 150, 170, 185, 120, 95, 60]
   return hues[hash % hues.length]
 }
 

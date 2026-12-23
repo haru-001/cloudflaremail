@@ -17,7 +17,7 @@ export type MailPopupItem = MailMessage & {
 /** 验证码小窗停留 90 秒，普通邮件 15 秒；鼠标放上去暂停 */
 const CODE_TTL = 90
 const MAIL_TTL = 15
-const MAX_VISIBLE = 3
+const MAX_VISIBLE = 2
 
 /**
  * 新邮件小窗：右下角堆叠，最新的在最下面最显眼。
@@ -38,7 +38,7 @@ export function NewMailPopups({
   const visible = items.slice(-MAX_VISIBLE)
   const hidden = items.length - visible.length
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-3 top-3 z-[80] flex flex-col items-stretch gap-2 sm:inset-x-auto sm:top-auto sm:right-5 sm:bottom-5 sm:w-[360px]">
+    <div className="pointer-events-none fixed inset-x-3 top-3 z-[80] flex flex-col items-stretch gap-2 sm:inset-x-auto sm:top-auto sm:right-5 sm:bottom-24 sm:w-[360px]">
       {hidden > 0 || items.length > 1 ? (
         <div className="pointer-events-auto flex items-center justify-between rounded-xl border border-border bg-popover/90 px-3 py-1.5 text-[11px] text-muted-foreground shadow-sm backdrop-blur-xl">
           <span>
@@ -160,10 +160,22 @@ function PopupCard({
             {item.subject || "(无主题)"}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <span className="text-[10.5px] text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-0.5">
+          <span className="mr-0.5 text-[10.5px] text-muted-foreground">
             {formatListTime(item.receivedAt) || "刚刚"}
           </span>
+          <button
+            type="button"
+            onClick={() => {
+              onOpen()
+              onDismiss()
+            }}
+            className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            aria-label="查看邮件"
+            title="查看邮件"
+          >
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             onClick={onDismiss}
@@ -176,7 +188,7 @@ function PopupCard({
       </div>
 
       {code ? (
-        <div className="px-3.5 pb-3 pl-4">
+        <div className="px-3.5 pb-3.5 pl-4">
           <button
             type="button"
             onClick={() => void copy(code, "code")}
@@ -207,20 +219,6 @@ function PopupCard({
           {item.preview}
         </div>
       ) : null}
-
-      <div className="flex items-center justify-end border-t border-border/70 px-2 py-1">
-        <button
-          type="button"
-          onClick={() => {
-            onOpen()
-            onDismiss()
-          }}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-primary hover:bg-primary/10"
-        >
-          查看邮件
-          <ArrowUpRight className="h-3.5 w-3.5" />
-        </button>
-      </div>
 
       {/* 倒计时条：走完自动关闭，鼠标放上去暂停 */}
       <span

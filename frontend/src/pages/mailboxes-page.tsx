@@ -989,7 +989,7 @@ export function MailboxesPage() {
               ) : null}
               <span className="flex-1">邮箱地址</span>
               <span className="hidden w-40 md:block">创建时间</span>
-              <span className="w-[164px] text-right">操作</span>
+              <span className="w-auto text-right sm:w-[164px]">操作</span>
             </div>
 
             {rows.length === 0 ? (
@@ -1174,26 +1174,7 @@ export function MailboxesPage() {
                       <span className="hidden w-40 shrink-0 text-xs text-muted-foreground tabular-nums md:block">
                         {formatCreated(mailbox.createdAt)}
                       </span>
-                      <div className="flex w-[164px] shrink-0 items-center justify-end gap-0.5">
-                        {canLabel ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-8 rounded-lg"
-                                onClick={() =>
-                                  openLabelDialog([mailbox.address])
-                                }
-                              >
-                                <Tag className="h-4 w-4" />
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" sideOffset={6}>
-                              标签和备注
-                            </TooltipContent>
-                          </Tooltip>
-                        ) : null}
+                      <div className="flex shrink-0 items-center justify-end gap-0.5 sm:w-[164px]">
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <Button
@@ -1213,13 +1194,32 @@ export function MailboxesPage() {
                             复制地址
                           </TooltipContent>
                         </Tooltip>
+                        {canLabel ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className={`size-8 rounded-lg ${canManageMailboxes ? "hidden sm:inline-flex" : ""}`}
+                                onClick={() =>
+                                  openLabelDialog([mailbox.address])
+                                }
+                              >
+                                <Tag className="h-4 w-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" sideOffset={6}>
+                              标签和备注
+                            </TooltipContent>
+                          </Tooltip>
+                        ) : null}
                         {canShare ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button
                                 variant="ghost"
                                 size="icon"
-                                className="size-8 rounded-lg"
+                                className={`size-8 rounded-lg ${canManageMailboxes ? "hidden sm:inline-flex" : ""}`}
                                 onClick={() => {
                                   setShareAddress(mailbox.address)
                                   setShareOpen(true)
@@ -1274,6 +1274,21 @@ export function MailboxesPage() {
                               <div className="absolute top-9 right-0 z-30 w-44 animate-in overflow-hidden rounded-xl border border-border bg-popover p-1 text-sm text-popover-foreground shadow-[0_18px_40px_color-mix(in_oklab,var(--color-foreground)_14%,transparent)] duration-100 fade-in-0 zoom-in-95">
                                 {[
                                   {
+                                    label: "标签和备注",
+                                    icon: <Tag className="h-3.5 w-3.5" />,
+                                    run: () => openLabelDialog([mailbox.address]),
+                                    mobileOnly: true,
+                                  },
+                                  {
+                                    label: "分享只读链接",
+                                    icon: <Link2 className="h-3.5 w-3.5" />,
+                                    run: () => {
+                                      setShareAddress(mailbox.address)
+                                      setShareOpen(true)
+                                    },
+                                    mobileOnly: true,
+                                  },
+                                  {
                                     label: mailbox.isFavorite
                                       ? "取消收藏"
                                       : "收藏",
@@ -1321,7 +1336,7 @@ export function MailboxesPage() {
                                       setMenuFor(null)
                                       void item.run()
                                     }}
-                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-muted"
+                                    className={`${"mobileOnly" in item && item.mobileOnly ? "sm:hidden" : ""} flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-muted`}
                                   >
                                     {item.icon}
                                     {item.label}

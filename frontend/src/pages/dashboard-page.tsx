@@ -53,6 +53,7 @@ import { AccountMenuToggle } from "@/components/account-menu"
 import { MailboxPicker } from "@/components/mailbox-picker"
 import { MiniMailWindow } from "@/components/mini-mail-window"
 import { NewMailPopups, type MailPopupItem } from "@/components/new-mail-popups"
+import { TagChip } from "@/components/tag-chip"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import {
@@ -683,12 +684,19 @@ export function DashboardPage() {
   useUnreadTitle(recentUnreadCount)
   const liveInbox = recentQuery.data
   const [knownTopId, setKnownTopId] = useState<number | null>(null)
+  // 只提醒打开页面之后收到的邮件（首次加载、切换范围时列表里的旧邮件不弹）
+  const [alertSince] = useState(() => Date.now() - 2 * 60 * 1000)
   const [freshIds, setFreshIds] = useState<number[]>([])
   const latestInboxId = liveInbox?.[0]?.id ?? null
   useEffect(() => {
     if (latestInboxId === null || !liveInbox) return
-    if (knownTopId !== null && latestInboxId > knownTopId) {
-      const arrived = liveInbox.filter((message) => message.id > knownTopId)
+    const arrived =
+      knownTopId !== null && latestInboxId > knownTopId
+        ? liveInbox.filter(
+            (message) => message.id > knownTopId && (parseServerDate(message.receivedAt)?.getTime() ?? Date.now()) >= alertSince,
+          )
+        : []
+    if (arrived.length) {
       setFreshIds((current) => [
         ...new Set([...current, ...arrived.map((message) => message.id)]),
       ])
@@ -1644,8 +1652,12 @@ export function DashboardPage() {
             </span>
           </div>
           {showMailbox ? (
-            <div className="mt-1 flex min-w-0">
+            <div className="mt-1 flex min-w-0 items-center gap-1">
               <MailboxChip address={message.mailbox ?? ""} />
+              {mailboxLabels
+                .get(message.mailbox ?? "")
+                ?.tags?.slice(0, 1)
+                .map((tag) => <TagChip key={tag} tag={tag} />)}
             </div>
           ) : null}
           <div className="mt-1 flex items-center gap-2">
@@ -2912,6 +2924,15 @@ export function DashboardPage() {
                       >
                         {detailMailbox || "--"}
                       </span>
+                      {mailboxLabels.get(detailMailbox)?.tags?.map((tag) => <TagChip key={tag} tag={tag} />)}
+                      {mailboxLabels.get(detailMailbox)?.note ? (
+                        <span
+                          className="hidden max-w-[220px] truncate text-[11.5px] text-muted-foreground lg:inline"
+                          title={mailboxLabels.get(detailMailbox)?.note ?? ""}
+                        >
+                          {mailboxLabels.get(detailMailbox)?.note?.split("\n")[0]}
+                        </span>
+                      ) : null}
                       <div className="flex shrink-0 items-center gap-1">
                         <Button
                           variant="ghost"
